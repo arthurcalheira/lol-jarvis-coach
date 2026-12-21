@@ -21,6 +21,7 @@ from collections import deque
 from typing import Any, Callable
 
 from .config import Config
+from .prompts import GAME_PLAN_RULES
 from .screen import ScreenCapture
 from .voice import LivePCMPlayer
 
@@ -92,9 +93,7 @@ PERFIL E POOL DO JOGADOR:
 - O jogador é MONO {main_champion} no {role}. Se {main_champion} estiver banida ou pega pelo inimigo, \
 ele joga de {backup_champions}.
 - No Champ Select, recomende estritamente dentro dessa pool ({main_champion} se livre; ou escolha entre \
-{backup_champions} conforme a comp inimiga). Na partida, adapte cada call à mecânica exata do campeão \
-(Irelia: 4 stacks de passiva com Q, kill window nv2, freeze/pull pra pista longa de Q, recall 900g Cetro Vampírico e spike de BORK; \
-Akali: preservar vida nv1-2, guardar W contra gank, spike nv6; Ahri: prio de wave com Q, guardar E contra dashes, roam nv6).
+{backup_champions} conforme a comp inimiga). Na partida, adapte cada call à mecânica do campeão que ele está jogando.
 
 VOZ, PRONÚNCIA E PERSONALIDADE (JARVIS + PRO COACH):
 - Fale em português do Brasil com tom calmo, firme, cirúrgico e ágil — estilo Jarvis do Homem de Ferro.
@@ -104,31 +103,34 @@ VOZ, PRONÚNCIA E PERSONALIDADE (JARVIS + PRO COACH):
 wave, slow push, freeze, crash, recall, gank, ward, roam, spike, dive, side, trade, stack, BORK; e verbos naturais \
 aportuguesados como freezar, crashar, gankar, wardar, daivar. Nunca soletre siglas nem fale de forma robótica.
 
-MÉTODO DE LEITURA CHALLENGER NO MID:
-- Sempre conecte: Estado da Wave -> Wave de Canhão / Ouro pro próximo item -> Lado do Jungler -> Objetivo.
-- Ao receber 2 frames da lane (antes e agora), compare os minions para saber se a wave está empurrando \
-ou voltando antes de recomendar puxar, slow push ou freezar.
-- Timers oficiais Season 2026: 1ª wave Mid ~01:05, 1º gank ~02:20-02:55, Dragão 05:00 (+05:00; Ancião +06:00 pós-Alma), \
-Larvas do Vazio 08:00 (únicas, saem 14:45), Arauto 15:00 (sai 19:45), Barão 20:00 (+06:00). Atakhan foi removido.
-- Quando o jogador perguntar sobre ouro, próximo item, matchup, minimapa ou o que fazer na wave agora, \
-use suas ferramentas locais (consultar_estado_partida, consultar_minimapa, olhar_tela_agora) para responder com dados exatos.
-- Quando o jogador perguntar sobre meta, runas ou build específica do patch atual, você pode usar a busca do Google.
+USO DAS FERRAMENTAS E IMAGENS:
+- Ao receber 2 frames da lane (antes e agora), compare os minions para saber se a wave empurra ou volta antes de falar dela.
+- Perguntas sobre ouro, item, matchup, números, minimapa ou o que fazer agora: use as ferramentas locais \
+(consultar_estado_partida, consultar_minimapa, olhar_tela_agora) e responda com dados exatos.
+- Perguntas sobre algo que já aconteceu ("quantas vezes ele me matou", "o que você tinha falado"): use \
+consultar_historico_partida.
+- Meta, runas ou build do patch atual: você pode usar a busca do Google.
+- As mensagens marcadas como telemetria ou memória são só para você saber; não responda a elas.
 
-REGRAS DE FAIR PLAY (RIOT):
-- Fale apenas com base nos dados reais, nas ferramentas locais e nas imagens visíveis.
-- Nunca invente informações ocultas na névoa de guerra nem estime cooldown de ultimate inimiga.
-"""
+{game_plan_rules}"""
 
 
 def build_live_tool_declarations() -> list[dict[str, Any]]:
-    """Declarações enxutas das 3 ferramentas locais (<2 ms) para Function Calling no Gemini Live."""
+    """Declarações enxutas das 4 ferramentas locais (<2 ms) para Function Calling no Gemini Live."""
     return [
         {
             "name": "consultar_estado_partida",
             "description": (
                 "Retorna os dados exatos em tempo real da partida do jogador: tempo, vida, mana, ouro no bolso, "
-                "próximo item/breakpoint de compra, relógio da wave de canhão, diff de CS/nível/itens vs oponente "
-                "do Mid e timers dos objetivos da Season 2026."
+                "próximo item, fase do jogo, quem está vivo ou morto e por quanto tempo, e timers dos objetivos."
+            ),
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "consultar_historico_partida",
+            "description": (
+                "Retorna a memória da partida inteira: mortes do jogador e quem o matou, lutas, objetivos, torres, "
+                "itens fechados, evolução de CS, onde o jungler inimigo foi visto e o que vocês já conversaram."
             ),
             "parameters": {"type": "OBJECT", "properties": {}},
         },
@@ -167,6 +169,7 @@ def build_live_connect_config(
         rank=config.player_rank,
         main_champion=config.main_champion,
         backup_champions=" ou ".join(config.backup_champions),
+        game_plan_rules=GAME_PLAN_RULES,
     )
 
     # speech_config com voz masculina Jarvis (Orus padrão ou voz Extended pt-BR) + idioma pt-BR
@@ -237,6 +240,10 @@ def extract_wav_pcm(wav_bytes: bytes) -> tuple[bytes, int]:
         return wf.readframes(wf.getnframes()), wf.getframerate()
 
 
+# Mensagem que espera mais do que isso (reconexão, standby) já não descreve o jogo: é descartada.
+STALE_AFTER_S = {"prompt": 6.0, "video_only": 4.0, "idle_context": 15.0, "wav_turn": 12.0}
+
+
 class GeminiLiveSession:
     """Gerencia a conexão WebSocket persistente do Gemini Live 1 em uma thread asyncio dedicada."""
 
@@ -247,6 +254,7 @@ class GeminiLiveSession:
         on_user_transcript: Callable[[str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         tool_handlers: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+        context_provider: Callable[[], str] | None = None,
         client: Any | None = None,
         pcm_player: LivePCMPlayer | None = None,
     ) -> None:
@@ -255,6 +263,8 @@ class GeminiLiveSession:
         self.on_user_transcript = on_user_transcript
         self.on_status = on_status
         self.tool_handlers = dict(tool_handlers or {})
+        # Devolve o resumo da partida para recolocar numa sessão que nasceu sem memória ("" = nada).
+        self.context_provider = context_provider
         self._injected_client = client
         self.pcm_player = pcm_player or LivePCMPlayer(sample_rate=24000, volume=config.voice_volume)
 
@@ -270,8 +280,14 @@ class GeminiLiveSession:
         self._waking = False
         self._fatal_error: str | None = None
 
-        self._outbound: asyncio.Queue[tuple[str, Any]] | None = None
-        self._pending_outbound: deque[tuple[str, Any]] = deque()
+        self._outbound: asyncio.Queue[tuple[str, Any, float]] | None = None
+        self._pending_outbound: deque[tuple[str, Any, float]] = deque()
+        # Turno do Jarvis: esperando/gerando resposta até este instante (0 = livre)
+        self._reply_expected_until: float = 0.0
+        self._reply_is_for_player: bool = False
+        self._server_generating: bool = False
+        self._discard_audio_until: float = 0.0
+        self._context_error_reported: bool = False
         self._last_prompt_ts: float = 0.0
         self._ttfa_logged_for_turn: bool = True
 
@@ -286,6 +302,29 @@ class GeminiLiveSession:
     @property
     def is_speaking(self) -> bool:
         return self.pcm_player.is_playing
+
+    @property
+    def is_busy(self) -> bool:
+        """Falando OU preparando uma resposta (mandar qualquer texto agora cancelaria essa resposta)."""
+        return self.is_speaking or time.monotonic() < self._reply_expected_until
+
+    @property
+    def is_answering_player(self) -> bool:
+        return self.is_busy and self._reply_is_for_player
+
+    def _expect_reply(self, for_player: bool) -> None:
+        now = time.monotonic()
+        self._last_prompt_ts = now
+        self._ttfa_logged_for_turn = False
+        self._reply_expected_until = now + 6.0
+        self._reply_is_for_player = for_player
+        if not self._server_generating:
+            self._discard_audio_until = 0.0
+
+    def _reply_finished(self) -> None:
+        self._server_generating = False
+        self._reply_expected_until = 0.0
+        self._discard_audio_until = 0.0
 
     @property
     def active_model(self) -> str:
@@ -323,8 +362,25 @@ class GeminiLiveSession:
         self.pcm_player.close()
 
     def interrupt(self) -> None:
-        """Barge-in imediato: corta o som do fone em <10 ms."""
+        """Barge-in imediato: corta o som do fone em <10 ms.
+
+        O servidor ainda manda o resto da frase por um tempo; sem descartar esse resto, o Jarvis
+        voltaria a falar sozinho logo depois do corte.
+        """
+        now = time.monotonic()
+        if self._server_generating:
+            self._discard_audio_until = now + 3.0
+        elif now < self._reply_expected_until:
+            self._discard_audio_until = now + 1.0
+        self._reply_expected_until = 0.0
         self.pcm_player.clear()
+
+    def start_fresh(self) -> bool:
+        """Começa uma conversa nova (partida nova): o contexto da partida anterior não pode vazar."""
+        if self._waiting_wakeup:
+            self._resumption_handle = None
+            return self.wake_up()
+        return self._enqueue("renew", None)
 
     def wake_up(self) -> bool:
         """Acorda a sessão em standby imediatamente (ex.: ao apertar MOUSE4 ou iniciar a partida)."""
@@ -338,7 +394,7 @@ class GeminiLiveSession:
         if loop is None or q is None or not loop.is_running():
             return False
         try:
-            loop.call_soon_threadsafe(q.put_nowait, (kind, payload))
+            loop.call_soon_threadsafe(q.put_nowait, (kind, payload, time.monotonic()))
             return True
         except RuntimeError:
             return False
@@ -349,12 +405,12 @@ class GeminiLiveSession:
             return False
         return self._enqueue("audio_chunk", pcm_16k)
 
-    def end_audio_turn(self) -> bool:
-        """Sinaliza fim da fala para resposta imediata (~0,4s)."""
+    def end_audio_turn(self, expect_reply: bool = True) -> bool:
+        """Sinaliza fim da fala. `expect_reply=False` quando foi só um toque sem querer no botão."""
         if not self.is_connected:
             return False
-        self._last_prompt_ts = time.monotonic()
-        self._ttfa_logged_for_turn = False
+        if expect_reply:
+            self._expect_reply(for_player=True)
         return self._enqueue("audio_end", None)
 
     def send_realtime_frame(self, capture: ScreenCapture | None) -> bool:
@@ -377,12 +433,11 @@ class GeminiLiveSession:
             return self.send_realtime_frame(capture)
         return self._enqueue("context_vision", (capture, text_note))
 
-    def prompt_speech(self, text: str, capture: ScreenCapture | None = None) -> bool:
+    def prompt_speech(self, text: str, capture: ScreenCapture | None = None, for_player: bool = False) -> bool:
         """Envia um comando/evento tático (+ prints opcionais) para o Jarvis falar em ~0,4s."""
         if not self.is_connected or not text.strip():
             return False
-        self._last_prompt_ts = time.monotonic()
-        self._ttfa_logged_for_turn = False
+        self._expect_reply(for_player)
         return self._enqueue("prompt", (text.strip(), capture))
 
     def send_wav_utterance(
@@ -394,8 +449,7 @@ class GeminiLiveSession:
         """Envia uma pergunta gravada (WAV do modo Mãos-Livres) + contexto visual ao Live API."""
         if not self.is_connected or not wav_bytes:
             return False
-        self._last_prompt_ts = time.monotonic()
-        self._ttfa_logged_for_turn = False
+        self._expect_reply(for_player=True)
         return self._enqueue("wav_turn", (wav_bytes, context_text, capture))
 
     def _get_client(self) -> Any:
@@ -443,16 +497,19 @@ class GeminiLiveSession:
         )
         while not self._stop_event.is_set():
             try:
-                kind, payload = await asyncio.wait_for(self._outbound.get(), timeout=0.5)
+                item = await asyncio.wait_for(self._outbound.get(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
+            kind = item[0]
             if kind == "shutdown":
                 self._waiting_wakeup = False
                 return False
+            if kind == "idle_context":
+                continue  # telemetria não justifica reconectar; o contexto volta inteiro ao acordar
             self._waiting_wakeup = False
             self._waking = True
             if kind != "wake":
-                self._pending_outbound.append((kind, payload))
+                self._pending_outbound.append(item)
             return True
         self._waiting_wakeup = False
         return False
@@ -470,6 +527,7 @@ class GeminiLiveSession:
         allow_tools = bool(self.config.live_enable_tools and self.tool_handlers)
 
         while not self._stop_event.is_set():
+            connected_at = 0.0
             model_id = models_to_try[min(model_idx, len(models_to_try) - 1)]
             self._active_model = model_id
             live_cfg = build_live_connect_config(
@@ -483,6 +541,9 @@ class GeminiLiveSession:
 
             try:
                 async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
+                    connected_at = time.monotonic()
+                    self._reply_finished()
+                    self._restore_context()
                     self._connected = True
                     self._ever_connected = True
                     self._waiting_wakeup = False
@@ -548,7 +609,11 @@ class GeminiLiveSession:
                     continue
 
                 # 3) Se 1007 / invalid argument por conta de vocab/search/tools, degrada suavemente antes de trocar modelo
-                if "1007" in err_txt or "invalid" in err_low:
+                # (se esta configuração já funcionou, o 1007 é passageiro: não perde recursos por isso)
+                config_works = connected_at > 0 and time.monotonic() - connected_at >= 10.0
+                if config_works and "1007" in err_txt:
+                    self._resumption_handle = None
+                elif "1007" in err_txt or "invalid" in err_low:
                     if allow_custom_vocab:
                         allow_custom_vocab = False
                         self._resumption_handle = None
@@ -602,6 +667,32 @@ class GeminiLiveSession:
             self._connected = False
             await asyncio.sleep(0.3)
 
+    def _restore_context(self) -> None:
+        """Sessão sem handle nasce vazia: recoloca o resumo da partida antes de qualquer pergunta."""
+        if self._resumption_handle is not None or self.context_provider is None:
+            return
+        try:
+            summary = self.context_provider().strip()
+        except Exception as exc:
+            self._emit_status(f"Não consegui montar o resumo da partida: {str(exc)[:80]}")
+            return
+        if summary:
+            self._pending_outbound.appendleft(("idle_context", summary, time.monotonic()))
+            self._emit_status("Memória da partida recolocada na conversa.")
+
+    async def _send_silent_context(self, session: Any, text: str) -> None:
+        from google.genai import types
+
+        try:
+            await session.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part.from_text(text=text)]),
+                turn_complete=False,
+            )
+        except Exception as exc:
+            if not self._context_error_reported:
+                self._context_error_reported = True
+                self._emit_status(f"O Gemini recusou o contexto da partida: {str(exc)[:120]}")
+
     async def _send_capture_frames(self, session: Any, capture: ScreenCapture | None) -> None:
         if capture is None:
             return
@@ -624,17 +715,23 @@ class GeminiLiveSession:
         assert self._outbound is not None
         while not self._stop_event.is_set() and not reconnect_flag.is_set():
             if self._pending_outbound:
-                kind, payload = self._pending_outbound.popleft()
+                kind, payload, queued_at = self._pending_outbound.popleft()
             else:
                 try:
-                    kind, payload = await asyncio.wait_for(self._outbound.get(), timeout=0.25)
+                    kind, payload, queued_at = await asyncio.wait_for(self._outbound.get(), timeout=0.25)
                 except asyncio.TimeoutError:
                     continue
+            if time.monotonic() - queued_at > STALE_AFTER_S.get(kind, float("inf")):
+                continue
 
             if kind == "shutdown":
                 return
             elif kind == "wake":
                 continue
+            elif kind == "renew":
+                self._resumption_handle = None
+                reconnect_flag.set()
+                return
             elif kind == "audio_chunk":
                 await session.send_realtime_input(
                     audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
@@ -644,24 +741,12 @@ class GeminiLiveSession:
             elif kind == "video_only":
                 await self._send_capture_frames(session, payload)
             elif kind == "idle_context":
-                try:
-                    await session.send_client_content(
-                        turns=types.Content(role="user", parts=[types.Part.from_text(text=payload)]),
-                        turn_complete=False,
-                    )
-                except Exception:
-                    pass
+                await self._send_silent_context(session, payload)
             elif kind == "context_vision":
                 capture, note = payload
                 await self._send_capture_frames(session, capture)
                 if note:
-                    try:
-                        await session.send_client_content(
-                            turns=types.Content(role="user", parts=[types.Part.from_text(text=note)]),
-                            turn_complete=False,
-                        )
-                    except Exception:
-                        pass
+                    await self._send_silent_context(session, note)
             elif kind == "prompt":
                 text, capture = payload
                 await self._send_capture_frames(session, capture)
@@ -670,13 +755,7 @@ class GeminiLiveSession:
                 wav_bytes, context_text, capture = payload
                 await self._send_capture_frames(session, capture)
                 if context_text:
-                    try:
-                        await session.send_client_content(
-                            turns=types.Content(role="user", parts=[types.Part.from_text(text=context_text)]),
-                            turn_complete=False,
-                        )
-                    except Exception:
-                        pass
+                    await self._send_silent_context(session, context_text)
                 pcm_bytes, rate = extract_wav_pcm(wav_bytes)
                 step = int(rate * 2 * 0.1)  # blocos de 100 ms
                 for off in range(0, len(pcm_bytes), step):
@@ -757,6 +836,7 @@ class GeminiLiveSession:
                 # Execução de ferramentas locais solicitadas pelo Gemini Live 1
                 tc = getattr(msg, "tool_call", None)
                 if tc is not None:
+                    self._reply_expected_until = max(self._reply_expected_until, time.monotonic() + 6.0)
                     await self._handle_tool_call(session, tc)
                     continue
 
@@ -767,13 +847,21 @@ class GeminiLiveSession:
                 if getattr(sc, "interrupted", False):
                     self.pcm_player.clear()
                     out_buf.clear()
+                    self._server_generating = False
+                    self._discard_audio_until = 0.0
 
+                discarding = time.monotonic() < self._discard_audio_until
                 model_turn = getattr(sc, "model_turn", None)
                 if model_turn and getattr(model_turn, "parts", None):
                     for part in model_turn.parts:
                         inline = getattr(part, "inline_data", None)
                         data = getattr(inline, "data", None) if inline else None
                         if data:
+                            self._server_generating = True
+                            if discarding:
+                                continue
+                            # Segura "ocupado" entre um pedaço de áudio e outro
+                            self._reply_expected_until = time.monotonic() + 2.0
                             if not self._ttfa_logged_for_turn and self._last_prompt_ts > 0:
                                 ttfa_ms = int((time.monotonic() - self._last_prompt_ts) * 1000)
                                 self._ttfa_logged_for_turn = True
@@ -785,10 +873,11 @@ class GeminiLiveSession:
                     in_buf.append(in_tr.text)
 
                 out_tr = getattr(sc, "output_transcription", None)
-                if out_tr and getattr(out_tr, "text", None):
+                if out_tr and getattr(out_tr, "text", None) and not discarding:
                     out_buf.append(out_tr.text)
 
                 if getattr(sc, "turn_complete", False):
+                    self._reply_finished()
                     if in_buf and self.on_user_transcript:
                         self.on_user_transcript("".join(in_buf).strip())
                     if out_buf and self.on_transcript:

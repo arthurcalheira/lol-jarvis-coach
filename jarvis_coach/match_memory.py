@@ -209,7 +209,7 @@ class MatchMemory:
         entries.sort(key=lambda e: e[0])
         return entries
 
-    def render(self, max_events: int = 14) -> str:
+    def render(self, max_events: int = 14, include_dialog: bool = True) -> str:
         """Resumo compacto da partida inteira para o prompt (cerca de 300-500 tokens)."""
         with self._lock:
             lines: list[str] = []
@@ -228,7 +228,7 @@ class MatchMemory:
             if self._sightings:
                 seen = " | ".join(f"{format_clock(t)} {champ}: {place}" for t, champ, place in self._sightings)
                 lines.append(f"Jungler inimigo visto em: {seen}")
-            if self._dialog:
+            if self._dialog and include_dialog:
                 lines.append("Conversa recente:")
                 lines.extend(f"- [{clock}] {who}: {text}" for clock, who, text in self._dialog)
             if not lines:

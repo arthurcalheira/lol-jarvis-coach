@@ -709,6 +709,7 @@ class _SpeechJob:
     text: str
     cache_key: str | None = None
     interrupt: bool = False
+    expires_at: float = float("inf")
 
 
 class JarvisSpeaker:
@@ -732,7 +733,12 @@ class JarvisSpeaker:
 
     @property
     def is_speaking(self) -> bool:
-        return self._is_speaking.is_set()
+        """Falando, gerando o áudio ou com frase na fila (tudo isso conta como ocupado)."""
+        return self._is_speaking.is_set() or self._pending_jobs > 0
+
+    @property
+    def _pending_jobs(self) -> int:
+        return self._queue.unfinished_tasks
 
     @property
     def last_engine_used(self) -> str:
@@ -745,13 +751,17 @@ class JarvisSpeaker:
             and time.monotonic() >= self._gemini_tts_cooldown_until
         )
 
-    def speak(self, text: str, interrupt: bool = False, cache_key: str | None = None) -> None:
+    def speak(
+        self, text: str, interrupt: bool = False, cache_key: str | None = None, ttl_s: float | None = None
+    ) -> None:
+        """Põe uma frase na fila. Com `ttl_s`, ela é descartada se não começar a tocar a tempo."""
         cleaned = text.strip()
         if not cleaned:
             return
         if interrupt:
             self.interrupt()
-        self._queue.put(_SpeechJob(text=cleaned, cache_key=cache_key, interrupt=interrupt))
+        expires_at = time.monotonic() + ttl_s if ttl_s is not None else float("inf")
+        self._queue.put(_SpeechJob(cleaned, cache_key, interrupt, expires_at))
 
     def prewarm_phrase(self, cache_key: str, text: str) -> None:
         """Pré-gera uma frase tática recorrente em background para resposta em <20 ms."""
@@ -789,7 +799,7 @@ class JarvisSpeaker:
     def wait_idle(self, timeout_s: float = 15.0) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if self._queue.empty() and not self._is_speaking.is_set():
+            if not self.is_speaking:
                 return
             time.sleep(0.04)
 
@@ -889,7 +899,7 @@ class JarvisSpeaker:
                         self._gemini_tts_cooldown_until = time.monotonic() + cooldown
                     print(f"[AVISO VOZ] {gemini_err} -> usando fallback Edge TTS.", flush=True)
 
-            if self._interrupt_event.is_set():
+            if self._interrupt_event.is_set() or time.monotonic() > job.expires_at:
                 self._queue.task_done()
                 continue
 
@@ -911,7 +921,7 @@ class JarvisSpeaker:
             # 2) Fallback: edge-tts em RAM (com fonética LoL BR para vozes monolíngues) -> Windows SAPI
             mp3_bytes, tts_err = self._resolve_mp3_bytes(job)
 
-            if self._interrupt_event.is_set():
+            if self._interrupt_event.is_set() or time.monotonic() > job.expires_at:
                 self._queue.task_done()
                 continue
 

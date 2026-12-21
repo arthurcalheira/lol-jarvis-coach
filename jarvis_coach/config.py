@@ -136,6 +136,9 @@ class Config:
     monitor_index: int = 1
     minimap_side: str = "right"
     minimap_ratio: float = 0.22
+    minimap_auto_size: bool = True  # descobre sozinho tamanho/lado do minimapa na tela
+    minimap_debug: bool = False  # salva recortes do minimapa em logs/minimapa para calibrar
+    capture_backend: str = "auto"  # "auto", "mss" (janela/sem borda) ou "dxgi" (tela cheia)
     lane_max_width: int = 1280
     wave_frame_gap_s: float = 2.2
     require_lol_focus: bool = True
@@ -160,6 +163,10 @@ class Config:
     @property
     def logs_dir(self) -> Path:
         return self.base_dir / "logs" / "partidas"
+
+    @property
+    def minimap_debug_dir(self) -> Path:
+        return self.base_dir / "logs" / "minimapa"
 
     @property
     def cache_dir(self) -> Path:
@@ -187,6 +194,10 @@ def load_config(env_path: str | Path | None = None) -> Config:
     minimap_side = os.environ.get("MINIMAP_SIDE", "right").strip().lower()
     if minimap_side not in {"right", "left"}:
         minimap_side = "right"
+
+    capture_backend = os.environ.get("CAPTURE_BACKEND", "auto").strip().lower()
+    if capture_backend not in {"auto", "mss", "dxgi"}:
+        capture_backend = "auto"
 
     tts_engine = os.environ.get("TTS_ENGINE", "auto").strip().lower()
     if tts_engine not in {"auto", "gemini", "edge"}:
@@ -243,6 +254,9 @@ def load_config(env_path: str | Path | None = None) -> Config:
         monitor_index=_env_int("MONITOR_INDEX", 1, minimum=1),
         minimap_side=minimap_side,
         minimap_ratio=_env_float("MINIMAP_RATIO", 0.22, minimum=0.12, maximum=0.40),
+        minimap_auto_size=_env_bool("MINIMAP_AUTO_SIZE", True),
+        minimap_debug=_env_bool("MINIMAP_DEBUG", False),
+        capture_backend=capture_backend,
         lane_max_width=_env_int("LANE_MAX_WIDTH", 1280, minimum=640),
         wave_frame_gap_s=_env_float("WAVE_FRAME_GAP_S", 2.2, minimum=0.8, maximum=5.0),
         require_lol_focus=_env_bool("REQUIRE_LOL_FOCUS", True),

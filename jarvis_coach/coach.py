@@ -5,8 +5,9 @@ Une todas as camadas otimizadas para Windows 11 sem GPU dedicada (720p):
   locais <2 ms e Google Search grátis no Free Tier) com fallback `gemini-4-live` -> `gemini-helium`.
 - Inteligência tática Mid estilo Challenger/Faker alimentada pela Riot Live Client Data API +
   Riot Data Dragon (`pt_BR/champion.json` e `item.json` do patch atual).
-- Rastreador local do minimapa a 2 FPS (~2 ms/quadro, <0,5% CPU) com ícones oficiais da Riot.
-- Captura 720p nítida com DPI awareness do Windows 11 + 2 quadros temporais para direção da wave.
+- Rastreador local do minimapa a 2 FPS com ícones oficiais da Riot e direção real de movimento.
+- Captura 720p em janela, sem borda ou tela cheia + 2 quadros temporais para direção da wave.
+- Memória da partida inteira (`match_memory`) compartilhada pelos dois cérebros.
 - Coach automático de Champ Select via LCU API (somente leitura) + dossiê pré-jogo na partida.
 - Voz bidirecional por Push-to-Talk (`MOUSE4`/`F6`) OU Mãos-Livres VAD (`F7`).
 """
@@ -21,19 +22,27 @@ from pathlib import Path
 from typing import Any
 
 from .audio_in import HandsFreeVADListener, PushToTalkRecorder
-from .brain import GeminiBrain
+from .brain import PERIODIC_TRIGGERS, GeminiBrain
 from .config import Config
 from .ddragon import DataDragonClient
 from .hotkeys import GlobalHotkeyMonitor
 from .lcu import DraftSnapshot, LCUClient
 from .live_api import GameSnapshot, LiveClientAPI
 from .live_brain import GeminiLiveSession
-from .mid_knowledge import analyze_draft_for_pool, analyze_matchup_and_threats
-from .minimap_tracker import MinimapTracker
+from .match_memory import MatchMemory
+from .mid_knowledge import analyze_draft_for_pool
+from .minimap_calibration import MinimapCalibrator
+from .minimap_tracker import ZONE_AT_PT, MinimapAlert, MinimapDetection, MinimapTracker
+from .prompts import build_match_context
 from .screen import ScreenCapture, ScreenCapturer
 from .triggers import CoachTrigger, TriggerEngine
 from .voice import JarvisSpeaker, play_beep
 from .window_focus import enable_windows_dpi_awareness, is_lol_window_focused
+
+
+MATCH_LOST_AFTER_S = 25.0  # API muda por menos que isso é engasgo do PC, não fim de partida
+LIVE_SYNC_INTERVAL_S = 60.0
+MINIMAP_DEBUG_MAX_FILES = 400
 
 
 class JarvisCoach:
@@ -41,16 +50,18 @@ class JarvisCoach:
 
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.api = LiveClientAPI(url=config.live_api_url)
         self.ddragon = DataDragonClient(cache_dir=config.ddragon_cache_dir)
+        self.api = LiveClientAPI(url=config.live_api_url, item_lookup=self.ddragon.item_cost)
         self.lcu = LCUClient(ddragon=self.ddragon, custom_install_dir=config.lol_install_dir)
         self.triggers = TriggerEngine(config)
         self.minimap_tracker = MinimapTracker()
+        self.match_memory = MatchMemory()
         self.screen = ScreenCapturer(
             monitor_index=config.monitor_index,
             minimap_side=config.minimap_side,
             minimap_ratio=config.minimap_ratio,
             lane_max_width=config.lane_max_width,
+            backend=config.capture_backend,
         )
         self.brain = GeminiBrain(config, ddragon=self.ddragon)
         self.speaker = JarvisSpeaker(config)
@@ -85,8 +96,9 @@ class JarvisCoach:
 
         self._in_match = False
         self._match_finished_guard = False
-        self._miss_polls = 0
+        self._matches_played = 0
         self._last_snapshot: GameSnapshot | None = None
+        self._last_snapshot_at: float = 0.0
         self._last_draft: DraftSnapshot | None = None
         self._last_draft_advised_sig: str = ""
         self._pregame_scouting_brief: str = ""
@@ -95,6 +107,15 @@ class JarvisCoach:
         self._match_notes: list[str] = []
         self._match_stop_event = threading.Event()
         self._minimap_thread: threading.Thread | None = None
+
+        self._last_player_request_t: float = 0.0  # último PTT/pergunta: o jogador tem prioridade
+        self._voice_generation = 0  # muda a cada corte de voz, para frases antigas não voltarem
+        self._live_retry_at: float = 0.0
+        self._live_retry_wait_s: float = 60.0
+        self._last_capture_ok_t: float = 0.0
+        self._capture_warned = False
+        self._debug_files_saved = 0
+        self._last_loop_error_t: float = -999.0
 
     @property
     def _using_live_voice(self) -> bool:
@@ -114,8 +135,16 @@ class JarvisCoach:
 
     @property
     def _is_jarvis_speaking(self) -> bool:
-        live_spk = self.live_session.is_speaking if self.live_session else False
-        return live_spk or self.speaker.is_speaking
+        """Falando ou já preparando uma resposta: mandar outra coisa agora cortaria essa fala."""
+        live_busy = self.live_session.is_busy if self.live_session else False
+        return live_busy or self.speaker.is_speaking
+
+    def _game_now(self) -> float:
+        """Relógio do jogo agora. O snapshot é de até 1,5s atrás; o minimapa precisa do tempo exato."""
+        snap = self._last_snapshot
+        if snap is None:
+            return 0.0
+        return snap.game_time_s + min(6.0, max(0.0, time.monotonic() - self._last_snapshot_at))
 
     def _is_hands_free_suppressed(self) -> bool:
         return self._is_jarvis_speaking or self.recorder.is_recording
@@ -124,17 +153,26 @@ class JarvisCoach:
         now = datetime.datetime.now().strftime("%H:%M:%S")
         print(f"[{now}] [{tag}] {message}", flush=True)
 
-    def _build_full_tactical_context(self, snap: GameSnapshot) -> str:
-        """Monta o pacote completo (Live API + Minimapa + Mid IQ / Data Dragon) em <1 ms."""
-        obj_text = self.triggers.objectives.summary_text(snap.game_time_s)
-        map_mem = self.minimap_tracker.format_map_memory(snap.game_time_s)
-        mid_intel = analyze_matchup_and_threats(snap, ddragon=self.ddragon)
-        parts = [snap.to_compact_context(obj_text)]
-        if map_mem:
-            parts.append(map_mem)
-        if mid_intel:
-            parts.append(f"INTELIGÊNCIA TÁTICA MID:\n{mid_intel}")
-        return "\n".join(parts)
+    def _build_full_tactical_context(self, snap: GameSnapshot, include_dialog: bool = True) -> str:
+        """Estado + minimapa + Mid IQ + memória da partida em um texto só."""
+        return build_match_context(
+            snap,
+            objectives_text=self.triggers.objectives.summary_text(snap.game_time_s),
+            map_memory=self.minimap_tracker.format_map_memory(max(snap.game_time_s, self._game_now())),
+            match_memory=self.match_memory.render(include_dialog=include_dialog),
+            ddragon=self.ddragon,
+        )
+
+    def _live_context_seed(self) -> str:
+        """Resumo para uma sessão Live que nasceu sem memória (reconexão ou partida nova)."""
+        snap = self._last_snapshot
+        if not self._in_match or snap is None:
+            return ""
+        brief = f"Dossiê pré-jogo:\n{self._pregame_scouting_brief}\n\n" if self._pregame_scouting_brief else ""
+        return (
+            "[Memória da partida em andamento — só para você saber, não responda agora]\n"
+            f"{brief}{self._build_full_tactical_context(snap)}"
+        )
 
     # ------------------------------------------------------------------
     # Ferramentas locais (<2 ms) expostas ao Gemini Live 1 (Function Calling)
@@ -142,6 +180,7 @@ class JarvisCoach:
     def _build_live_tool_handlers(self) -> dict[str, Any]:
         return {
             "consultar_estado_partida": self._tool_get_match_state,
+            "consultar_historico_partida": self._tool_get_history,
             "consultar_minimapa": self._tool_get_minimap,
             "olhar_tela_agora": self._tool_capture_screen,
         }
@@ -149,16 +188,19 @@ class JarvisCoach:
     def _tool_get_match_state(self, _args: dict[str, Any]) -> str:
         snap = self.api.fetch_snapshot(preferred_role=self.config.role) or self._last_snapshot
         if snap is not None:
-            return self._build_full_tactical_context(snap)
+            return self._build_full_tactical_context(snap, include_dialog=False)
         if self._last_draft is not None:
             return self._last_draft.to_prompt_context()
         return "Nenhuma partida ativa ou Champ Select detectado no momento."
+
+    def _tool_get_history(self, _args: dict[str, Any]) -> str:
+        return self.match_memory.render(max_events=30) or "Nada relevante aconteceu ainda nesta partida."
 
     def _tool_get_minimap(self, _args: dict[str, Any]) -> str:
         snap = self._last_snapshot
         if snap is None:
             return "Partida ainda não iniciada; sem leituras do minimapa."
-        mem = self.minimap_tracker.format_map_memory(snap.game_time_s)
+        mem = self.minimap_tracker.format_map_memory(self._game_now())
         return mem or "Nenhum campeão inimigo confirmado no minimapa nos últimos 90 segundos."
 
     def _tool_capture_screen(self, _args: dict[str, Any]) -> tuple[str, ScreenCapture | None]:
@@ -168,7 +210,7 @@ class JarvisCoach:
             return "A janela do League of Legends não está em foco no momento (Alt-Tab).", None
         cap = self.screen.capture()
         if cap is None:
-            return "Não foi possível capturar a tela agora.", None
+            return f"Não foi possível capturar a tela agora ({self.screen.last_problem or 'sem imagem'}).", None
         return "Captura atual em 720p e recorte do minimapa enviados. Analise a imagem agora.", cap
 
     def _print_banner(self) -> None:
@@ -183,7 +225,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v3.1 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.0 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -204,45 +246,96 @@ class JarvisCoach:
         print(f"  Silenciar  : toque em {' ou '.join(self.config.mute_keys)} (Ctrl+C para sair)")
         print("=" * 72)
 
-    def _init_live_mode_if_enabled(self) -> None:
+    def _init_live_mode_if_enabled(self, quiet: bool = False) -> bool:
         if self.config.coach_mode != "live":
-            return
-        self._log("SISTEMA", f"Conectando ao {self.config.live_model} (áudio nativo ~0,4s)...")
+            return False
+        if not quiet:
+            self._log("SISTEMA", f"Conectando ao {self.config.live_model} (áudio nativo ~0,4s)...")
         session = GeminiLiveSession(
             config=self.config,
             on_transcript=self._on_live_jarvis_transcript,
-            on_user_transcript=lambda txt: self._log("VOCÊ", txt) if txt else None,
-            on_status=lambda msg: self._log("LIVE", msg),
+            on_user_transcript=self._on_player_transcript,
+            on_status=lambda msg: None if quiet and not self._using_live_voice else self._log("LIVE", msg),
             tool_handlers=self._build_live_tool_handlers(),
+            context_provider=self._live_context_seed,
         )
         if session.start(connect_timeout_s=8.0):
             self.live_session = session
             self._live_fallback_notified = False
-        else:
-            session.close()
+            self._live_retry_wait_s = 60.0
+            return True
+        session.close()
+        self._live_retry_at = time.monotonic() + self._live_retry_wait_s
+        if not quiet:
             self._log(
                 "AVISO",
                 "Não foi possível conectar ao Gemini Live agora — ativando fallback automático para Gemini Helium Streaming.",
             )
+        return False
 
-    def _on_live_jarvis_transcript(self, text: str) -> None:
-        if not text:
+    def _retry_live_if_due(self) -> None:
+        """Internet caiu e voltou: tenta recuperar a voz Live em vez de ficar no Helium para sempre."""
+        now = time.monotonic()
+        if self.config.coach_mode != "live" or self._using_live_voice or now < self._live_retry_at:
             return
-        clock = self._last_snapshot.clock if self._last_snapshot else "lobby"
-        self._match_notes.append(f"[{clock}] {text}")
+        dead = self.live_session
+        if dead is not None and dead.fatal_error is None:
+            return
+        self._live_retry_at = now + self._live_retry_wait_s + 20.0
+        self._live_retry_wait_s = min(300.0, self._live_retry_wait_s * 2)
+        self.live_session = None
+
+        def _worker() -> None:
+            if dead is not None:
+                dead.close()
+            if self._init_live_mode_if_enabled(quiet=True):
+                self._log("LIVE", "Voz Live recuperada.")
+
+        threading.Thread(target=_worker, name="jarvis-live-retry", daemon=True).start()
+
+    def _on_player_transcript(self, text: str) -> None:
+        if text:
+            self._log("VOCÊ", text)
+            self.match_memory.note_player(self._clock(), text)
+
+    def _clock(self) -> str:
+        return self._last_snapshot.clock if self._last_snapshot else "lobby"
+
+    def _record_jarvis_line(self, text: str, tag: str = "") -> None:
+        """Único lugar que guarda o que foi FALADO (memória, anti-repetição e relatório pós-jogo)."""
+        clock = self._clock()
+        self._match_notes.append(f"[{clock}] {f'({tag}) ' if tag else ''}{text}")
         self.brain.remember_spoken(clock, text)
+        self.match_memory.note_jarvis(clock, text)
         self._log("JARVIS", f"{clock} | {text}")
 
-    def _say_direct(self, text: str, interrupt: bool = False, cache_key: str | None = None) -> None:
+    def _on_live_jarvis_transcript(self, text: str) -> None:
+        if text:
+            self._record_jarvis_line(text)
+
+    def _say_direct(
+        self,
+        text: str,
+        interrupt: bool = False,
+        cache_key: str | None = None,
+        ttl_s: float | None = None,
+        for_player: bool = False,
+    ) -> None:
         """Fala uma frase exata usando a voz única do modo ativo (Live ou Helium)."""
         if self._using_live_voice and self.live_session is not None:
             if interrupt:
                 self.live_session.interrupt()
             self.live_session.prompt_speech(
-                f"Diga esta orientação tática ao jogador em português do Brasil, de forma calma, direta e curta: {text}"
+                f"Diga esta orientação tática ao jogador em português do Brasil, de forma calma, direta e curta: {text}",
+                for_player=for_player,
             )
             return
-        self.speaker.speak(text, interrupt=interrupt, cache_key=cache_key)
+        self.speaker.speak(text, interrupt=interrupt, cache_key=cache_key, ttl_s=ttl_s)
+
+    def _say_failure(self) -> None:
+        """O jogador pediu algo e não deu: ele está olhando o jogo, então precisa OUVIR que falhou."""
+        play_beep(300, 160, enabled=self.config.enable_beep)
+        self.speaker.speak("Não consegui responder agora. Tenta de novo.", cache_key="falha_resposta", ttl_s=15.0)
 
     def run(self) -> None:
         """Loop principal: Champ Select (LCU) -> Partida ao Vivo -> Pós-Jogo."""
@@ -280,13 +373,14 @@ class JarvisCoach:
 
         try:
             while not self._stop_event.is_set():
-                snap = self.api.fetch_snapshot(preferred_role=self.config.role)
-                if snap is not None:
-                    self._handle_active_snapshot(snap)
-                else:
-                    self._handle_no_snapshot()
-                    self._poll_champ_select_if_due()
-                time.sleep(self.config.poll_interval_s)
+                try:
+                    self._poll_once()
+                except Exception as exc:
+                    # Um dado inesperado da API não pode derrubar o Jarvis no meio da partida.
+                    if time.monotonic() - self._last_loop_error_t > 30.0:
+                        self._last_loop_error_t = time.monotonic()
+                        self._log("AVISO", f"Erro no loop principal (seguindo): {type(exc).__name__}: {exc}")
+                self._stop_event.wait(self.config.poll_interval_s)
         except KeyboardInterrupt:
             self._log("SISTEMA", "Encerrando Jarvis...")
         finally:
@@ -298,6 +392,15 @@ class JarvisCoach:
                 self.live_session.close()
             self.speaker.close()
             self.screen.close()
+
+    def _poll_once(self) -> None:
+        self._retry_live_if_due()
+        snap = self.api.fetch_snapshot(preferred_role=self.config.role)
+        if snap is not None:
+            self._handle_active_snapshot(snap)
+        else:
+            self._handle_no_snapshot()
+            self._poll_champ_select_if_due()
 
     # ------------------------------------------------------------------
     # Champ Select (LCU API) + Dossiê Pré-Jogo
@@ -371,7 +474,6 @@ class JarvisCoach:
     # Partida ao Vivo + Rastreador Local do Minimapa a 2 FPS
     # ------------------------------------------------------------------
     def _handle_active_snapshot(self, snap: GameSnapshot) -> None:
-        self._miss_polls = 0
         self._last_draft = None
 
         if self._match_finished_guard:
@@ -381,13 +483,17 @@ class JarvisCoach:
                 return
 
         self._last_snapshot = snap
+        self._last_snapshot_at = time.monotonic()
 
         if not self._in_match:
             self._in_match = True
             self._match_notes = []
-            self._last_live_sync_t = 0.0
+            self._last_live_sync_t = time.monotonic()
+            self._last_capture_ok_t = time.monotonic()
+            self._capture_warned = False
             self.triggers.reset()
             self.minimap_tracker.reset()
+            self.match_memory.reset()
             self.brain.reset_match_memory()
             opp_name = snap.lane_opponent.champion if snap.lane_opponent else "?"
             self._log(
@@ -395,12 +501,16 @@ class JarvisCoach:
                 f"Conectado! {snap.me.champion} ({snap.me.position}) vs {opp_name} | {snap.side_pt}",
             )
             if self._using_live_voice and self.live_session is not None:
-                self.live_session.wake_up()
-                if self._pregame_scouting_brief:
-                    self.live_session.sync_idle_context(
-                        f"[Dossiê pré-jogo da partida que acabou de começar]\n{self._pregame_scouting_brief}"
-                    )
-                    self._pregame_scouting_brief = ""
+                if self._matches_played > 0:
+                    # Conversa nova: sem isso o Jarvis misturaria esta partida com a anterior.
+                    self.live_session.start_fresh()
+                else:
+                    self.live_session.wake_up()
+                    if self._pregame_scouting_brief:
+                        self.live_session.sync_idle_context(
+                            f"[Dossiê pré-jogo da partida que acabou de começar]\n{self._pregame_scouting_brief}"
+                        )
+            self._matches_played += 1
             if self.config.enable_minimap_tracker and self.config.enable_vision:
                 self._start_minimap_tracker_for_match(snap)
 
@@ -409,36 +519,44 @@ class JarvisCoach:
             self._finish_match()
             return
 
-        # Sincronia silenciosa periódica (~22s) do estado para o Live APENAS quando ocioso
-        # (nunca conflita com áudio do microfone ou fala ativa!)
-        now_m = time.monotonic()
-        if (
-            self._using_live_voice
-            and self.live_session is not None
-            and not self.recorder.is_recording
-            and not self._is_jarvis_speaking
-            and (now_m - self._last_live_sync_t) >= 22.0
-        ):
-            self._last_live_sync_t = now_m
-            self.live_session.sync_idle_context(
-                f"[Telemetria silenciosa atualizada — não responda ainda]\n{self._build_full_tactical_context(snap)}"
-            )
+        self.match_memory.observe(snap)
+        busy = self.recorder.is_recording or self._is_jarvis_speaking or self._busy_lock.locked()
 
-        if self._proactive_muted or self.recorder.is_recording:
-            return
-
-        trigger = self.triggers.evaluate(snap)
+        # O motor sempre vê o snapshot (objetivos, combate, itens), mesmo mudo ou ocupado: assim ele
+        # não perde avisos únicos nem responde com placar de dragão velho depois.
+        trigger = self.triggers.evaluate(snap, can_speak=not busy and not self._proactive_muted)
         if trigger is None:
+            if not busy:
+                self._sync_live_context(snap)
             return
-
-        if self._is_jarvis_speaking or not self._busy_lock.acquire(blocking=False):
+        if not self._busy_lock.acquire(blocking=False):
             return
-
         threading.Thread(
             target=self._run_proactive_trigger,
             args=(snap, trigger, False),
             daemon=True,
         ).start()
+
+    def _sync_live_context(self, snap: GameSnapshot) -> None:
+        """Conta para a sessão Live o que mudou, em silêncio e só quando ninguém está falando.
+
+        Vai o estado atual + acontecimentos novos. O pacote completo segue nos gatilhos e nas
+        ferramentas; repeti-lo aqui enchia a janela da sessão e empurrava a conversa para fora.
+        """
+        now_m = time.monotonic()
+        if not self._using_live_voice or self.live_session is None or self.live_session.is_standby:
+            return
+        if now_m - self._last_live_sync_t < LIVE_SYNC_INTERVAL_S or self.triggers.combat.in_combat(snap.game_time_s):
+            return
+        self._last_live_sync_t = now_m
+        parts = [snap.to_compact_context(self.triggers.objectives.summary_text(snap.game_time_s))]
+        parts.append(self.minimap_tracker.format_map_memory(self._game_now()))
+        news = self.match_memory.drain_updates(snap.game_time_s)
+        if news:
+            parts.append(f"Aconteceu desde a última atualização: {news}")
+        self.live_session.sync_idle_context(
+            "[Telemetria silenciosa atualizada — não responda ainda]\n" + "\n".join(p for p in parts if p)
+        )
 
     def _start_minimap_tracker_for_match(self, snap: GameSnapshot) -> None:
         """Baixa os 5 ícones inimigos (cache em disco) e liga o loop do minimapa a 2 FPS."""
@@ -448,54 +566,142 @@ class JarvisCoach:
         enemies = [(e.champion, e.raw_champion_name) for e in snap.enemies]
 
         def _bootstrap_and_loop() -> None:
-            loaded = 0
-            for champ, raw_name in enemies:
-                icon = self.ddragon.get_champion_icon(champ, raw_champion_name=raw_name)
-                if icon is not None and self.minimap_tracker.register_enemy_icon(champ, icon):
-                    loaded += 1
-            if loaded == 0:
-                self._log("MINIMAPA", "Sem ícones do Data Dragon disponíveis; rastreador local pausado.")
-                return
-            self._log("MINIMAPA", f"Rastreador 2 FPS ativo para {loaded}/{len(enemies)} inimigos (<0,5% CPU).")
-
+            missing = list(enemies)
+            next_icon_try = 0.0
+            calibration_tries = 12 if self.config.minimap_auto_size and snap.is_summoners_rift else 0
+            next_calibration = 0.0
+            announced = False
             step_s = 1.0 / max(0.5, self.config.minimap_fps)
+
             while self._in_match and not match_stop.is_set() and not self._stop_event.is_set():
                 t0 = time.monotonic()
-                cur_snap = self._last_snapshot
-                if (
-                    cur_snap is not None
-                    and not cur_snap.me.is_dead
-                    and not self._proactive_muted
-                    and is_lol_window_focused(require_focus=self.config.require_lol_focus)
-                ):
-                    mini_img = self.screen.capture_minimap_image()
-                    if mini_img is not None:
-                        alerts = self.minimap_tracker.update(mini_img, cur_snap)
-                        for alert in alerts:
-                            self._dispatch_minimap_alert(alert)
-                elapsed = time.monotonic() - t0
-                match_stop.wait(timeout=max(0.05, step_s - elapsed))
+                try:
+                    if missing and t0 >= next_icon_try:
+                        missing = [e for e in missing if not self._load_enemy_icon(*e)]
+                        next_icon_try = time.monotonic() + 30.0
+                        if not announced or not missing:
+                            announced = True
+                            ok = len(enemies) - len(missing)
+                            self._log("MINIMAPA", f"Rastreador ativo para {ok}/{len(enemies)} inimigos.")
+                    if is_lol_window_focused(require_focus=self.config.require_lol_focus):
+                        if calibration_tries > 0 and t0 >= next_calibration:
+                            calibration_tries -= 1
+                            next_calibration = t0 + 5.0
+                            if self._calibrate_minimap(last_try=calibration_tries == 0):
+                                calibration_tries = 0
+                        if self.minimap_tracker.registered_champions:
+                            self._track_minimap_frame()
+                except Exception as exc:
+                    if t0 - self._last_loop_error_t > 30.0:
+                        self._last_loop_error_t = t0
+                        self._log("AVISO", f"Erro no rastreador do minimapa (seguindo): {type(exc).__name__}: {exc}")
+                match_stop.wait(timeout=max(0.05, step_s - (time.monotonic() - t0)))
 
         self._minimap_thread = threading.Thread(target=_bootstrap_and_loop, name="jarvis-minimap", daemon=True)
         self._minimap_thread.start()
 
-    def _dispatch_minimap_alert(self, alert: Any) -> None:
-        """Dispara alerta imediato do rastreador do minimapa (ex: Jungler no rio!)."""
-        if self.recorder.is_recording or self._proactive_muted:
+    def _load_enemy_icon(self, champion: str, raw_name: str) -> bool:
+        icon = self.ddragon.get_champion_icon(champion, raw_champion_name=raw_name)
+        return icon is not None and self.minimap_tracker.register_enemy_icon(champion, icon)
+
+    def _calibrate_minimap(self, last_try: bool) -> bool:
+        """Acha tamanho e lado reais do minimapa; se não tiver certeza, mantém o do .env."""
+        map_image = self.ddragon.get_map_image()
+        if map_image is None:
+            return False
+        calibrator = MinimapCalibrator(map_image)
+        found = []
+        for side in ("right", "left"):
+            corner = self.screen.capture_corner(side)
+            result = calibrator.locate(corner, side) if corner is not None else None
+            if result is not None:
+                found.append(result)
+        score, box = max(found, key=lambda f: f[0]) if found else (0.0, None)
+        if box is not None and score >= 0.42:
+            self.screen.set_minimap_box(box)
+            side_pt = "direito" if box.side == "right" else "esquerdo"
+            self._log("MINIMAPA", f"Tamanho detectado: {box.ratio:.3f} da altura, lado {side_pt} (certeza {score:.2f}).")
+            return True
+        if last_try:
+            self._log(
+                "MINIMAPA",
+                f"Não reconheci o tamanho do minimapa (certeza {score:.2f}); usando MINIMAP_RATIO="
+                f"{self.config.minimap_ratio}. Confira o debug_minimap.jpg do testar_jarvis.bat.",
+            )
+        return False
+
+    def _track_minimap_frame(self) -> None:
+        # Continua rastreando morto ou mudo: é quando o jogador mais pergunta onde está todo mundo.
+        snap = self._last_snapshot
+        if snap is None:
             return
+        image = self.screen.capture_minimap_image()
+        now_m = time.monotonic()
+        if image is None:
+            self._warn_if_blind(now_m)
+            return
+        self._last_capture_ok_t = now_m
+        alerts = self.minimap_tracker.update(
+            image, snap, now_s=self._game_now(), can_alert=self._can_minimap_alert
+        )
+        jungler = snap.enemy_jungler.champion if snap.enemy_jungler else ""
+        for det in self.minimap_tracker.confirmed_now:
+            if det.champion == jungler:
+                self.match_memory.note_sighting(self._game_now(), det.champion, ZONE_AT_PT.get(det.zone, det.zone))
+        if self.config.minimap_debug:
+            self._save_minimap_debug(image, self.minimap_tracker.confirmed_now, bool(alerts))
+        for alert in alerts:
+            self._dispatch_minimap_alert(alert)
+
+    def _warn_if_blind(self, now_m: float) -> None:
+        """Avisa uma vez, por voz, que a tela não está sendo vista (o console fica atrás do jogo)."""
+        if self._capture_warned or now_m - self._last_capture_ok_t < 20.0 or self._is_jarvis_speaking:
+            return
+        self._capture_warned = True
+        self._log(
+            "AVISO",
+            f"Não estou conseguindo ver a tela do jogo ({self.screen.last_problem}). "
+            "Se estiver em Tela Cheia, use Sem Moldura; voz, ouro, itens e objetivos continuam funcionando.",
+        )
+        self._say_direct("Não estou conseguindo ver sua tela. O resto continua funcionando.", cache_key="sem_tela")
+
+    def _save_minimap_debug(self, image: Any, detections: list[MinimapDetection], alerted: bool) -> None:
+        """MINIMAP_DEBUG=true: guarda recortes reais para calibrar o rastreador depois."""
+        if self._debug_files_saved >= MINIMAP_DEBUG_MAX_FILES:
+            return
+        self._debug_files_saved += 1
+        folder = self.config.minimap_debug_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        seen = "_".join(f"{re.sub(r'[^A-Za-z]', '', d.champion)}-{d.zone}" for d in detections) or "nada"
+        name = f"{self._debug_files_saved:04d}_{int(self._game_now())}s{'_ALERTA' if alerted else ''}_{seen}.png"
+        image.save(folder / name[:180])
+
+    def _can_minimap_alert(self, priority: str) -> bool:
+        if self._proactive_muted or self.recorder.is_recording:
+            return False
+        if self.live_session is not None and self.live_session.is_answering_player:
+            return False
+        if priority == "alta":
+            return True  # gank chegando vale mesmo trocando com o oponente
+        now_s = self._game_now()
+        return (
+            not self._is_jarvis_speaking
+            and self.triggers.can_speak(now_s)
+            and not self.triggers.combat.in_combat(now_s)
+        )
+
+    def _dispatch_minimap_alert(self, alert: MinimapAlert) -> None:
         self.triggers.mark_spoken(alert.game_time_s)
         self._log("MINIMAPA", alert.message)
-        clock = self._last_snapshot.clock if self._last_snapshot else "--:--"
-        self._match_notes.append(f"[{clock}] (MINIMAPA) {alert.message}")
-        self.brain.remember_spoken("minimapa", alert.message)
-        self._say_direct(alert.message, interrupt=(alert.priority == "alta"))
+        if not self._using_live_voice:
+            self._record_jarvis_line(alert.message, tag="MINIMAPA")
+        self._say_direct(alert.message, interrupt=(alert.priority == "alta"), ttl_s=4.0)
 
     def _handle_no_snapshot(self) -> None:
         self._match_finished_guard = False
         if not self._in_match:
             return
-        self._miss_polls += 1
-        if self._miss_polls >= 4:
+        if time.monotonic() - self._last_snapshot_at >= MATCH_LOST_AFTER_S:
             self._finish_match()
 
     def _capture_for_trigger(self, trigger: CoachTrigger) -> ScreenCapture | None:
@@ -508,53 +714,67 @@ class JarvisCoach:
             return self.screen.capture_wave_pair(gap_s=self.config.wave_frame_gap_s)
         return self.screen.capture()
 
+    def _still_worth_saying(self, snap: GameSnapshot, trigger: CoachTrigger, started_at: float) -> bool:
+        """Confere de novo na hora de falar: capturar e pensar leva segundos, e o jogo não espera."""
+        if self._proactive_muted or self.recorder.is_recording or self._last_player_request_t > started_at:
+            return False
+        latest = self._last_snapshot
+        if not self._in_match or latest is None or self._is_jarvis_speaking:
+            return False
+        if self.triggers.combat.in_combat(self._game_now()):
+            return False
+        if latest.me.is_dead != snap.me.is_dead:
+            return False
+        return time.monotonic() - started_at <= (12.0 if trigger.needs_vision else 6.0)
+
     def _run_proactive_trigger(self, snap: GameSnapshot, trigger: CoachTrigger, force_speak: bool) -> None:
+        started_at = time.monotonic()
         try:
             capture = self._capture_for_trigger(trigger)
             if trigger.needs_vision and self.config.enable_vision and capture is None and not force_speak:
-                # Jogador está em Alt-Tab fora do LoL -> pula check-in silenciosamente
+                if trigger.kind in PERIODIC_TRIGGERS or not is_lol_window_focused(self.config.require_lol_focus):
+                    return  # Alt-Tab, ou check-in que só existe por causa da imagem
+            if not force_speak and not self._still_worth_saying(snap, trigger, started_at):
                 return
 
-            obj_text = self.triggers.objectives.summary_text(snap.game_time_s)
-            map_mem = self.minimap_tracker.format_map_memory(snap.game_time_s)
-
-            # No modo LIVE:
-            # - Para WAVE_CHECK periódico, usamos a triagem silenciosa JSON do Helium primeiro
-            #   (assim o Live nunca fala "Silêncio"!) e só falamos na voz Live se houver algo útil.
-            # - Para todos os outros gatilhos de alto valor e MANUAL_INSPECT, mandamos direto ao
-            #   Gemini Live 1 para resposta em ~0,4s!
-            if self._using_live_voice and self.live_session is not None and trigger.kind != "WAVE_CHECK":
-                full_ctx = self._build_full_tactical_context(snap)
+            # No modo LIVE os check-ins periódicos passam antes pela triagem JSON do Helium (o Live
+            # falaria "Silêncio" em voz alta). Os demais gatilhos vão direto, com resposta em ~0,4s.
+            if self._using_live_voice and self.live_session is not None and trigger.kind not in PERIODIC_TRIGGERS:
                 prompt = (
                     f"GATILHO ({trigger.kind}): {trigger.reason}\n"
-                    f"ESTADO:\n{full_ctx}\n"
+                    f"{self._build_full_tactical_context(snap, include_dialog=False)}\n"
                     "Responda com 1 ou 2 frases curtas, cirúrgicas e diretas em PT-BR."
                 )
                 self.triggers.mark_spoken(snap.game_time_s)
-                self.live_session.prompt_speech(prompt, capture=capture)
+                self.live_session.prompt_speech(prompt, capture=capture, for_player=force_speak)
                 return
 
             decision = self.brain.proactive_check(
                 snapshot=snap,
                 trigger=trigger,
-                objectives_text=obj_text,
+                objectives_text=self.triggers.objectives.summary_text(snap.game_time_s),
                 capture=capture,
-                map_memory=map_mem,
+                map_memory=self.minimap_tracker.format_map_memory(self._game_now()),
+                match_memory=self.match_memory.render(),
                 force_speak=force_speak,
             )
-
-            if decision.speak and decision.text:
-                self.triggers.mark_spoken(snap.game_time_s)
-                self._match_notes.append(f"[{snap.clock}] ({trigger.kind}) {decision.text}")
-                if self._using_live_voice and self.live_session is not None:
-                    self._say_direct(decision.text, interrupt=(decision.priority == "alta" or force_speak))
-                else:
-                    self._log("JARVIS", f"{snap.clock} | {decision.text}")
-                    self.speaker.speak(decision.text, interrupt=(decision.priority == "alta" or force_speak))
-            elif trigger.kind == "WAVE_CHECK":
-                self._log("CHECK", f"{snap.clock} | Wave/mapa (2 frames 720p) — sem alerta necessário.")
+            if not decision.speak or not decision.text:
+                if force_speak:
+                    self._say_failure()
+                elif trigger.kind in PERIODIC_TRIGGERS:
+                    self._log("CHECK", f"{snap.clock} | Tela/mapa conferidos — sem alerta necessário.")
+                return
+            if not force_speak and not self._still_worth_saying(snap, trigger, started_at):
+                self._log("CHECK", f"{snap.clock} | Call descartada: a situação mudou enquanto eu pensava.")
+                return
+            self.triggers.mark_spoken(snap.game_time_s)
+            if not self._using_live_voice:
+                self._record_jarvis_line(decision.text, tag=trigger.kind)
+            self._say_direct(decision.text, interrupt=force_speak, ttl_s=None if force_speak else 8.0, for_player=force_speak)
         except Exception as exc:
             self._log("AVISO", f"Falha na análise ({trigger.kind}): {exc}")
+            if force_speak:
+                self._say_failure()
         finally:
             self._busy_lock.release()
 
@@ -562,11 +782,13 @@ class JarvisCoach:
     # Voz Bidirecional (Push-to-Talk + Mãos-Livres + Inspeção Rápida)
     # ------------------------------------------------------------------
     def _interrupt_all_voice(self) -> None:
+        self._voice_generation += 1
         if self.live_session is not None:
             self.live_session.interrupt()
         self.speaker.interrupt()
 
     def _on_ptt_down(self) -> None:
+        self._last_player_request_t = time.monotonic()
         self._interrupt_all_voice()
         self._ptt_streaming_live = False
 
@@ -589,6 +811,7 @@ class JarvisCoach:
             self._log("MIC", "Ouvindo... (solte o botão para enviar)")
         else:
             self._log("AVISO", "Microfone indisponível. Verifique sounddevice/dispositivo padrão.")
+            self._say_direct("Não consegui abrir seu microfone.", cache_key="sem_mic")
 
     def _push_live_frame_only(self) -> None:
         if not self._using_live_voice or self.live_session is None:
@@ -605,9 +828,10 @@ class JarvisCoach:
         wav_bytes = self.recorder.stop()
 
         if was_live_stream and self._using_live_voice and self.live_session is not None:
+            # Mesmo num toque curto demais, fecha o turno: pedaços de áudio já podem ter sido enviados.
+            self.live_session.end_audio_turn(expect_reply=wav_bytes is not None)
             if wav_bytes is not None:
                 play_beep(520, 45, enabled=self.config.enable_beep)
-                self.live_session.end_audio_turn()
             return
 
         if wav_bytes is None:
@@ -622,6 +846,9 @@ class JarvisCoach:
         self._answer_recorded_wav(wav_bytes, hands_free=True)
 
     def _answer_recorded_wav(self, wav_bytes: bytes, hands_free: bool) -> None:
+        self._last_player_request_t = time.monotonic()
+        generation = self._voice_generation
+
         def _worker() -> None:
             with self._busy_lock:
                 try:
@@ -632,7 +859,7 @@ class JarvisCoach:
                         else None
                     )
                     obj_text = self.triggers.objectives.summary_text(snap.game_time_s) if snap else ""
-                    map_mem = self.minimap_tracker.format_map_memory(snap.game_time_s) if snap else ""
+                    map_mem = self.minimap_tracker.format_map_memory(self._game_now()) if snap else ""
 
                     # No modo Live sem wake-word obrigatório, envia direto ao WebSocket (~0,4s!)
                     if self._using_live_voice and self.live_session is not None and not (
@@ -655,6 +882,8 @@ class JarvisCoach:
 
                     def _on_sentence(sentence: str) -> None:
                         nonlocal first_emitted
+                        if self._voice_generation != generation:
+                            return  # o jogador já falou de novo: esta resposta ficou velha
                         is_first = not first_emitted
                         if is_first:
                             first_emitted = True
@@ -668,19 +897,20 @@ class JarvisCoach:
                         objectives_text=obj_text,
                         capture=capture,
                         map_memory=map_mem,
+                        match_memory=self.match_memory.render(),
                         draft=self._last_draft,
                         hands_free_wake_word=(hands_free and self.config.wake_word_required),
                         on_sentence=None if relay_to_live else _on_sentence,
                     )
                     if reply:
-                        clock = snap.clock if snap else "lobby"
-                        self._match_notes.append(f"[{clock}] (VOZ) {reply}")
                         if relay_to_live:
-                            self._say_direct(reply, interrupt=True)
+                            self._say_direct(reply, interrupt=True, for_player=True)
                         else:
-                            self._log("JARVIS", f"{clock} | {reply}")
+                            self._record_jarvis_line(reply, tag="VOZ")
                 except Exception as exc:
                     self._log("AVISO", f"Erro ao responder pergunta: {exc}")
+                    if not hands_free:
+                        self._say_failure()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -705,7 +935,10 @@ class JarvisCoach:
             self._say_direct("Nenhuma partida ativa no momento.", interrupt=True, cache_key="no_match")
             return
 
-        if not self._busy_lock.acquire(blocking=False):
+        self._last_player_request_t = time.monotonic()
+        # Se um check-in de rotina estiver no meio, ele desiste ao ver o pedido do jogador.
+        if not self._busy_lock.acquire(timeout=4.0):
+            self._say_failure()
             return
 
         play_beep(660, 45, enabled=self.config.enable_beep)
@@ -715,6 +948,9 @@ class JarvisCoach:
             reason=(
                 "O jogador pediu inspeção imediata da wave. Compare os 2 quadros da lane e o minimapa "
                 "e diga em 1 frase direta estilo Challenger o que fazer agora (puxar, freezar, dar recall ou rotacionar)."
+                if snap.phase == "early_lane"
+                else "O jogador pediu uma leitura imediata da situação. Olhe a tela, o minimapa, quem está vivo e os "
+                "objetivos e diga em 1 frase direta a melhor jogada agora (agrupar, disputar, ceder, empurrar side ou base)."
             ),
             needs_vision=True,
             priority="alta",
@@ -739,8 +975,9 @@ class JarvisCoach:
         final_snap = self._last_snapshot
         notes = list(self._match_notes)
         self._in_match = False
+        history = self.match_memory.render(max_events=40)
+        self._pregame_scouting_brief = ""
         self._match_stop_event.set()
-        self._miss_polls = 0
         self._last_snapshot = None
         self._match_notes = []
 
@@ -751,7 +988,7 @@ class JarvisCoach:
         def _postgame_worker() -> None:
             try:
                 obj_text = self.triggers.objectives.summary_text(final_snap.game_time_s)
-                spoken, md_text = self.brain.generate_postgame_report(final_snap, notes, obj_text)
+                spoken, md_text = self.brain.generate_postgame_report(final_snap, notes, obj_text, match_memory=history)
                 self.config.logs_dir.mkdir(parents=True, exist_ok=True)
                 stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M")
                 safe_champ = re.sub(r"[^A-Za-z0-9_-]", "", final_snap.me.champion) or "Match"
