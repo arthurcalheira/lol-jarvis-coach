@@ -140,7 +140,7 @@ class DxgiGrabber:
         for kwargs in candidates:
             try:
                 camera = factory(**kwargs)
-            except IndexError:
+            except (IndexError, RuntimeError):  # placa/monitor inexistente ou placa sem tela principal
                 continue
             self._camera = camera
             self._origin = _camera_origin(camera)
