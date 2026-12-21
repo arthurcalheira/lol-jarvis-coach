@@ -1,0 +1,18 @@
+# Ambiente virtual e Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Segredos locais (NUNCA subir a chave da API!)
+.env
+
+# Saídas temporárias, cache de voz e relatórios locais
+cache/
+logs/
+debug_lane.jpg
+debug_minimap.jpg
+*.mp3
+*.wav
