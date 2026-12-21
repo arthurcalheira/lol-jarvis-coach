@@ -9,16 +9,23 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo ========================================================
-echo   Diagnostico Rapido - LoL Jarvis Coach
+echo   Diagnostico Completo - LoL Jarvis Coach v3.0
 echo ========================================================
 echo.
-echo [1/3] Testando voz PT-BR no seu fone...
-".venv\Scripts\python.exe" -m jarvis_coach --test-voice
+echo [1/4] Benchmark local de CPU/ms (confere impacto zero nos FPS)...
+".venv\Scripts\python.exe" -m jarvis_coach --benchmark
 echo.
-echo [2/3] Testando captura leve de tela e recorte do minimapa...
+echo [2/4] Testando captura 720p com DPI awareness e recorte do minimapa...
 ".venv\Scripts\python.exe" -m jarvis_coach --test-capture
 echo.
-echo [3/3] Rodando simulacao Mid (Ahri vs Yasuo) com Gemini Helium...
+echo [3/4] Testando Gemini Live 1 (voz nativa instantanea ~0,4s)...
+".venv\Scripts\python.exe" -m jarvis_coach --test-live
+if errorlevel 1 (
+    echo [AVISO] Live indisponivel agora; testando voz fallback em RAM...
+    ".venv\Scripts\python.exe" -m jarvis_coach --test-voice
+)
+echo.
+echo [4/4] Rodando simulacao Mid (Ahri vs Yasuo) com Gemini Helium...
 ".venv\Scripts\python.exe" -m jarvis_coach --simulate
 echo.
 echo Diagnostico finalizado!

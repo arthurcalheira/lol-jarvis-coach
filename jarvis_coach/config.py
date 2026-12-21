@@ -8,6 +8,7 @@ from pathlib import Path
 
 VALID_THINKING_LEVELS = {"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}
 VALID_ROLES = {"MID", "TOP", "JUNGLE", "ADC", "SUP"}
+VALID_COACH_MODES = {"live", "helium"}
 
 
 def _load_dotenv_file(env_path: Path) -> None:
@@ -77,37 +78,71 @@ def _env_thinking(name: str, default: str) -> str:
 
 @dataclass(frozen=True)
 class Config:
-    """Configuração imutável do LoL Jarvis Coach."""
+    """Configuração imutável do LoL Jarvis Coach v3."""
 
     gemini_api_key: str
+
+    # Modo principal: "live" (gemini-live-1 GA ~0.4s com áudio nativo) ou "helium" (streaming + TTS)
+    coach_mode: str = "live"
+
+    # Modelos (dez/2026: gemini-live-1 é o modelo Live estável recomendado pela Google)
     gemini_model: str = "gemini-helium"
+    live_model: str = "gemini-live-1"
+    live_fallback_model: str = "gemini-4-live"
+    live_voice_name: str = "Charon"
+    live_enable_google_search: bool = True
+    live_enable_tools: bool = True
+
+    # Níveis de raciocínio
     thinking_proactive: str = "MINIMAL"
-    thinking_voice: str = "LOW"
+    thinking_voice: str = "MINIMAL"
     thinking_postgame: str = "MEDIUM"
 
+    # Perfil do jogador (Mono Irelia Mid + reservas Akali / Ahri)
     role: str = "MID"
     player_rank: str = "Prata/Ouro"
+    main_champion: str = "Irelia"
+    backup_champions: tuple[str, ...] = ("Akali", "Ahri")
 
-    ptt_keys: tuple[str, ...] = ("MOUSE4", "CAPSLOCK")
+    # Atalhos globais (sem CAPSLOCK por padrão para não alternar maiúsculas!)
+    ptt_keys: tuple[str, ...] = ("MOUSE4", "F6")
+    hands_free_keys: tuple[str, ...] = ("F7",)
     inspect_keys: tuple[str, ...] = ("MOUSE5", "F8")
     mute_keys: tuple[str, ...] = ("F9",)
 
+    # Modo Mãos-Livres (VAD leve por RMS)
+    hands_free_default: bool = False
+    wake_word_required: bool = True
+    vad_silence_s: float = 0.75
+    vad_energy_multiplier: float = 2.6
+
+    # Voz PT-BR para modo Helium / fallback
     voice_name: str = "pt-BR-AntonioNeural"
-    voice_rate: str = "+12%"
+    voice_rate: str = "+14%"
     voice_volume: float = 0.85
     enable_beep: bool = True
 
+    # Visão 720p nativa + 2 frames temporais + rastreador de minimapa a 2 FPS
     enable_vision: bool = True
+    enable_minimap_tracker: bool = True
+    minimap_fps: float = 2.0
+    enable_lcu_draft: bool = True
+    lol_install_dir: str = ""
     monitor_index: int = 1
     minimap_side: str = "right"
     minimap_ratio: float = 0.22
+    lane_max_width: int = 1280
+    wave_frame_gap_s: float = 2.2
+    require_lol_focus: bool = True
 
+    # Ritmo do modo proativo (anti-spam)
     lane_check_interval_s: int = 35
     macro_check_interval_s: int = 55
     min_proactive_gap_s: int = 25
     high_gold_threshold: int = 1300
     poll_interval_s: float = 1.5
 
+    # Persistência e API local
     save_postgame_report: bool = True
     live_api_url: str = "https://127.0.0.1:2999/liveclientdata/allgamedata"
     base_dir: Path = Path(".")
@@ -125,6 +160,10 @@ class Config:
     def cache_dir(self) -> Path:
         return self.base_dir / "cache" / "voz"
 
+    @property
+    def ddragon_cache_dir(self) -> Path:
+        return self.base_dir / "cache" / "ddragon"
+
 
 def load_config(env_path: str | Path | None = None) -> Config:
     """Carrega configuração a partir do arquivo .env e variáveis de ambiente."""
@@ -136,29 +175,58 @@ def load_config(env_path: str | Path | None = None) -> Config:
     if role not in VALID_ROLES:
         role = "MID"
 
+    coach_mode = os.environ.get("COACH_MODE", "live").strip().lower()
+    if coach_mode not in VALID_COACH_MODES:
+        coach_mode = "live"
+
     minimap_side = os.environ.get("MINIMAP_SIDE", "right").strip().lower()
     if minimap_side not in {"right", "left"}:
         minimap_side = "right"
 
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
+        coach_mode=coach_mode,
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium",
+        live_model=os.environ.get("LIVE_MODEL", "gemini-live-1").strip() or "gemini-live-1",
+        live_fallback_model=os.environ.get("LIVE_FALLBACK_MODEL", "gemini-4-live").strip() or "gemini-4-live",
+        live_voice_name=os.environ.get("LIVE_VOICE_NAME", "Charon").strip() or "Charon",
+        live_enable_google_search=_env_bool("LIVE_ENABLE_GOOGLE_SEARCH", True),
+        live_enable_tools=_env_bool("LIVE_ENABLE_TOOLS", True),
         thinking_proactive=_env_thinking("GEMINI_THINKING_PROACTIVE", "MINIMAL"),
-        thinking_voice=_env_thinking("GEMINI_THINKING_VOICE", "LOW"),
+        thinking_voice=_env_thinking("GEMINI_THINKING_VOICE", "MINIMAL"),
         thinking_postgame=_env_thinking("GEMINI_THINKING_POSTGAME", "MEDIUM"),
         role=role,
         player_rank=os.environ.get("PLAYER_RANK", "Prata/Ouro").strip() or "Prata/Ouro",
-        ptt_keys=_env_keys("PTT_KEYS", "MOUSE4,CAPSLOCK"),
+        main_champion=os.environ.get("MAIN_CHAMPION", "Irelia").strip() or "Irelia",
+        backup_champions=tuple(
+            p.strip()
+            for p in os.environ.get("BACKUP_CHAMPIONS", "Akali,Ahri").split(",")
+            if p.strip()
+        )
+        or ("Akali", "Ahri"),
+        ptt_keys=_env_keys("PTT_KEYS", "MOUSE4,F6"),
+        hands_free_keys=_env_keys("HANDS_FREE_KEYS", "F7"),
         inspect_keys=_env_keys("INSPECT_KEYS", "MOUSE5,F8"),
         mute_keys=_env_keys("MUTE_KEYS", "F9"),
+        hands_free_default=_env_bool("HANDS_FREE_DEFAULT", False),
+        wake_word_required=_env_bool("WAKE_WORD_REQUIRED", True),
+        vad_silence_s=_env_float("VAD_SILENCE_S", 0.75, minimum=0.35, maximum=2.0),
+        vad_energy_multiplier=_env_float("VAD_ENERGY_MULTIPLIER", 2.6, minimum=1.4, maximum=8.0),
         voice_name=os.environ.get("VOICE_NAME", "pt-BR-AntonioNeural").strip() or "pt-BR-AntonioNeural",
-        voice_rate=os.environ.get("VOICE_RATE", "+12%").strip() or "+12%",
+        voice_rate=os.environ.get("VOICE_RATE", "+14%").strip() or "+14%",
         voice_volume=_env_float("VOICE_VOLUME", 0.85, minimum=0.0, maximum=1.0),
         enable_beep=_env_bool("ENABLE_BEEP", True),
         enable_vision=_env_bool("ENABLE_VISION", True),
+        enable_minimap_tracker=_env_bool("ENABLE_MINIMAP_TRACKER", True),
+        minimap_fps=_env_float("MINIMAP_FPS", 2.0, minimum=0.5, maximum=4.0),
+        enable_lcu_draft=_env_bool("ENABLE_LCU_DRAFT", True),
+        lol_install_dir=os.environ.get("LOL_INSTALL_DIR", "").strip(),
         monitor_index=_env_int("MONITOR_INDEX", 1, minimum=1),
         minimap_side=minimap_side,
         minimap_ratio=_env_float("MINIMAP_RATIO", 0.22, minimum=0.12, maximum=0.40),
+        lane_max_width=_env_int("LANE_MAX_WIDTH", 1280, minimum=640),
+        wave_frame_gap_s=_env_float("WAVE_FRAME_GAP_S", 2.2, minimum=0.8, maximum=5.0),
+        require_lol_focus=_env_bool("REQUIRE_LOL_FOCUS", True),
         lane_check_interval_s=_env_int("LANE_CHECK_INTERVAL_S", 35, minimum=15),
         macro_check_interval_s=_env_int("MACRO_CHECK_INTERVAL_S", 55, minimum=20),
         min_proactive_gap_s=_env_int("MIN_PROACTIVE_GAP_S", 25, minimum=10),

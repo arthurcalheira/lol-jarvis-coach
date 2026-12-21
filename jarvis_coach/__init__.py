@@ -1,3 +1,3 @@
-"""LoL Jarvis Coach — coach proativo de IA por voz para League of Legends."""
+"""LoL Jarvis Coach — Coach proativo por voz estilo Jarvis + Mid Challenger para League of Legends."""
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"

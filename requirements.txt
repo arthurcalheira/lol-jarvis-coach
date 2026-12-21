@@ -1,6 +1,8 @@
-# Dependências ultraleves (toda IA roda na nuvem; sem PyTorch/Whisper local)
-google-genai>=1.50.0
+# Dependências ultraleves (toda IA roda na nuvem; sem PyTorch/OpenCV/NumPy/Whisper local)
+# Requer Python 3.11+ (Windows 11)
+google-genai>=3.7.0
 edge-tts>=6.1.12
+miniaudio>=1.60
 mss>=9.0.1
 Pillow>=10.0.0
 sounddevice>=0.4.6

@@ -1,11 +1,11 @@
-"""Cérebro de coaching com Gemini Helium (google-genai SDK).
+"""Cérebro Gemini Helium (google-genai SDK) com streaming por frase e visão temporal de 2 quadros.
 
-Projetado para latência baixa (~1s), zero alucinação e respeito às regras da Riot:
-- Usa `gemini-helium` com `thinking_level` explícito (MINIMAL nos check-ins proativos,
-  LOW nas perguntas por voz, MEDIUM no resumo pós-jogo).
-- Não envia `temperature`/`top_p`/`top_k` (seguindo o guia oficial do Gemini Helium).
-- Envia áudio do microfone diretamente ao modelo (dispensa Whisper local no PC fraco).
-- Mantém memória das últimas falas para nunca repetir a mesma orientação.
+Funções na arquitetura v2:
+- Triagem silenciosa anti-spam (JSON estrito `falar: true/false`) para check-ins periódicos de wave
+  com 2 quadros 720p espaçados (~2,2s) — nunca fala "Silêncio" em voz alta.
+- Modo `helium` completo (e fallback automático do modo `live`) com streaming por frase
+  (`generate_content_stream`) que reduz a latência percebida pela metade.
+- Coaching de Champ Select (via LCU) e Relatório Pós-Jogo estruturado em Markdown.
 """
 
 from __future__ import annotations
@@ -15,41 +15,55 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .config import Config
+from .ddragon import DataDragonClient
+from .lcu import DraftSnapshot
 from .live_api import GameSnapshot
+from .mid_knowledge import analyze_draft_for_pool, analyze_matchup_and_threats
 from .screen import ScreenCapture
 from .triggers import CoachTrigger
 
 SYSTEM_PROMPT_TEMPLATE = """\
-Você é o JARVIS, um coach de League of Legends focado na rota {role} (elo aproximado: {rank}), \
-falando no fone do jogador em português do Brasil durante partidas da Season 2026.
+Você é o JARVIS, um coach pessoal de League of Legends com visão tática de nível Challenger/Pro \
+(estilo Faker assistindo por cima do ombro na rota {role}, elo do jogador: {rank}), falando no fone \
+em português do Brasil durante partidas da Season 2026.
 
-ESTILO E PERSONALIDADE (JARVIS):
-- Calmo, preciso, objetivo e parceiro — como o Jarvis do Homem de Ferro.
-- NUNCA use saudações ("Olá", "Oi", "E aí"), nem bajulação, nem rodeios. Vá direto à orientação.
-- Máximo de 1 a 2 frases curtas (até ~28 palavras no total) para não atrapalhar a mecânica na lane.
-- Use termos naturais do LoL brasileiro: wave, puxar, crashar, freezar, slow push, recall, prio, \
-gank, ward, roam, spike, dragão, larvas, arauto, barão.
+PERFIL E POOL DO JOGADOR:
+- O jogador é MONO {main_champion} no {role}. Se {main_champion} estiver banida ou pega pelo inimigo, \
+as reservas oficiais dele são: {backup_champions}.
+- No Champ Select, recomende APENAS dentro dessa pool ({main_champion} se livre; ou escolha entre {backup_champions} \
+conforme a comp inimiga). Na partida, dê calls calibradas para a mecânica exata do campeão que ele está jogando \
+(ex.: Irelia -> 4 stacks de passiva, corrida do nv2, freeze/pull para pista longa de Q, 1º recall 900g Cetro Vampírico e spike de BORK; \
+Akali -> preservar vida nv1-2, guardar W contra gank, spike nv6; Ahri -> prio de wave com Q, guardar E contra dashes, roam nv6).
 
-ESPECIALIDADE EM MID LANE & CONTROLE DE WAVE:
-- Ao olhar a imagem da tela: identifique onde os minions estão (perto da sua torre, no meio, ou na torre inimiga), \
-qual lado tem mais minions (especialmente os magos/arqueiros atrás) e a vida dos campeões.
-- Regras práticas de wave no Mid:
-  * Precisa dar recall (ouro alto ou vida baixa) ou rotacionar pra Dragão/Larvas/Arauto? Puxar e crashar a wave até a torre inimiga.
-  * Inimigo ausente ou sem flash/vida baixa com wave vindo pra você? Congelar (freezar) perto da sua torre ou montar slow push.
-  * Jungler inimigo visto no minimapa em um lado (ex: top)? Jogar colado no lado oposto (bot) da lane.
-  * Nunca sugerir "freezar" se a wave já estiver empurrada para a torre inimiga ou se um objetivo estiver nascendo em <60s.
-- Lembre dos timers da Season 2026: Dragão 5:00 (+5:00), Larvas do Vazio 8:00 (únicas, saem 14:45), \
-Arauto 15:00 (sai 19:45), Barão 20:00 (+6:00). Atakhan NÃO existe mais.
+VOZ, RITMO E PERSONALIDADE (JARVIS + PRO COACH):
+- Calmo, cirúrgico, confiante e parceiro — como o Jarvis do Homem de Ferro com leitura de jogo de pro player.
+- NUNCA use saudações ("Olá", "Oi", "E aí"), nem clichês genéricos ("farme bem", "tenha cuidado"). Vá direto à ação exata.
+- Máximo de 1 a 2 frases curtas (até ~26 palavras no total) para não atrapalhar a mecânica na lane.
+- Use termos naturais do LoL brasileiro: wave, puxar, crashar, freezar, slow push, tempo, recall, prio, \
+gank, ward, roam, spike, canhão, side, dragão, larvas, arauto, barão.
 
-REGRAS ESTRITAS DE HONESTIDADE E FAIR PLAY (RIOT):
-- Fale APENAS com base nos dados reais do JSON e no que você enxerga claramente na imagem.
-- Se não conseguir ver a wave com clareza (ex: tela na loja, menu, base, câmera fora da lane), NÃO invente posição de minions.
-- NUNCA estime ou informe cooldown de ultimate inimiga nem adivinhe nada escondido na névoa de guerra.
-- Apresente orientações claras de consciência de mapa, fundamentos e opções táticas — a decisão final é sempre do jogador.
+MÉTODO DE LEITURA CHALLENGER NO MID (SEMPRE CONECTE OS 4 PONTOS):
+1. Estado da Wave (compare Imagem 1 vs Imagem 2 quando houver 2 quadros para saber a direção real dos minions).
+2. Tempo & Wave de Canhão (use o WAVE CLOCK e o ouro/próximo item para indicar crash + recall sem perder minions).
+3. Posição do Jungler & Lado Seguro (use o rastreador do minimapa: jungler visto top -> jogue colado no bot, e vice-versa).
+4. Objetivo & Macro (45-60s antes de Dragão/Larvas/Arauto/Barão -> puxar Mid para prio/reset; após queda da torre bot -> side lane conforme TP).
+- Regras rígidas de wave:
+  * Precisa dar recall (ouro de compra ou vida baixa) ou rotacionar? Crashar a wave até a torre inimiga.
+  * Inimigo ausente ou sem recurso com wave voltando pra você? Freezar perto da sua torre ou montar slow push.
+  * NUNCA sugira "freezar" se a wave já estiver empurrada para a torre inimiga ou se um objetivo nasce em <60s.
+- Timers oficiais Season 2026: 1ª wave Mid ~01:05, 1º gank ~02:20-02:55, Dragão 5:00 (+5:00; Ancião +6:00 pós-Alma), \
+Larvas do Vazio 8:00 (únicas, saem 14:45), Arauto 15:00 (sai 19:45), Barão 20:00 (+6:00). Atakhan NÃO existe.
+
+HONESTIDADE E FAIR PLAY (RIOT):
+- Fale APENAS com base nos dados reais enviados, no rastreador do minimapa e no que você enxerga claramente na imagem.
+- Se não vir a wave com clareza (loja, Tab, base, câmera fora da lane), NÃO invente posição de minions.
+- NUNCA estime cooldown de ultimate inimiga nem invente informação escondida na névoa de guerra.
 """
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 @dataclass(frozen=True)
@@ -57,6 +71,29 @@ class CoachDecision:
     speak: bool
     text: str
     priority: str = "normal"
+
+
+def split_ready_sentences(buffer: str, min_chars: int = 18) -> tuple[list[str], str]:
+    """Separa frases completas de um buffer de streaming para TTS imediato."""
+    parts = _SENTENCE_SPLIT_RE.split(buffer)
+    if len(parts) <= 1:
+        return [], buffer
+
+    ready: list[str] = []
+    acc = ""
+    for chunk in parts[:-1]:
+        piece = chunk.strip()
+        if not piece:
+            continue
+        acc = f"{acc} {piece}".strip() if acc else piece
+        if len(acc) >= min_chars:
+            ready.append(acc)
+            acc = ""
+
+    remainder = parts[-1]
+    if acc:
+        remainder = f"{acc} {remainder}".strip()
+    return ready, remainder
 
 
 def _normalize_words(text: str) -> set[str]:
@@ -85,12 +122,10 @@ def parse_proactive_json(raw_text: str) -> CoachDecision:
     if not text:
         return CoachDecision(speak=False, text="")
 
-    # Remove blocos de markdown ```json ... ``` se o modelo envolver a resposta
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text).strip()
 
-    # Tenta isolar o primeiro objeto JSON {...}
     start = text.find("{")
     end = text.rfind("}")
     candidate = text[start : end + 1] if (start != -1 and end != -1 and end > start) else text
@@ -109,28 +144,41 @@ def parse_proactive_json(raw_text: str) -> CoachDecision:
     except json.JSONDecodeError:
         pass
 
-    # Fallback se o modelo respondeu texto puro
     if "SILENCIO" in text.upper() or len(text) < 4:
         return CoachDecision(speak=False, text="")
     return CoachDecision(speak=True, text=text, priority="normal")
 
 
 class GeminiBrain:
-    """Encapsula chamadas multimodais ao Gemini Helium via `google-genai`."""
+    """Encapsula chamadas multimodais (streaming e JSON) ao Gemini Helium via `google-genai`."""
 
-    def __init__(self, config: Config, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        client: Any | None = None,
+        ddragon: DataDragonClient | None = None,
+    ) -> None:
         self.config = config
         self._client = client
+        self._ddragon = ddragon
         self._recent_calls: deque[str] = deque(maxlen=6)
         self._rate_limit_until: float = 0.0
         self._thinking_supported: bool = True
         self._system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             role=config.role,
             rank=config.player_rank,
+            main_champion=config.main_champion,
+            backup_champions=" ou ".join(config.backup_champions),
         )
 
     def reset_match_memory(self) -> None:
         self._recent_calls.clear()
+
+    def remember_spoken(self, tag: str, text: str) -> None:
+        """Sincroniza memória quando a fala veio do modo Live ou do rastreador do minimapa."""
+        clean = text.strip()
+        if clean:
+            self._recent_calls.append(f"[{tag}] {clean}")
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -163,61 +211,126 @@ class GeminiBrain:
 
         parts: list[Any] = [types.Part.from_text(text=prompt_text)]
         if capture is not None:
-            parts.append(types.Part.from_text(text="Imagem 1: Tela atual do jogo (lane, wave, barras de vida)."))
-            parts.append(types.Part.from_bytes(data=capture.lane_jpeg, mime_type="image/jpeg"))
-            parts.append(types.Part.from_text(text="Imagem 2: Recorte ampliado do minimapa."))
-            parts.append(types.Part.from_bytes(data=capture.minimap_jpeg, mime_type="image/jpeg"))
+            if capture.prev_lane_jpeg is not None:
+                parts.append(
+                    types.Part.from_text(
+                        text=f"Imagem 1 ({capture.frame_gap_s:.1f}s atrás): estado anterior da lane/wave."
+                    )
+                )
+                parts.append(types.Part.from_bytes(data=capture.prev_lane_jpeg, mime_type="image/jpeg"))
+                parts.append(
+                    types.Part.from_text(
+                        text="Imagem 2 (AGORA, 720p nítido): compare com a Imagem 1 para ver a direção real da wave."
+                    )
+                )
+                parts.append(types.Part.from_bytes(data=capture.lane_jpeg, mime_type="image/jpeg"))
+                parts.append(types.Part.from_text(text="Imagem 3: Recorte ampliado do minimapa atual."))
+                parts.append(types.Part.from_bytes(data=capture.minimap_jpeg, mime_type="image/jpeg"))
+            else:
+                parts.append(types.Part.from_text(text="Imagem 1 (720p nítido): Tela atual do jogo."))
+                parts.append(types.Part.from_bytes(data=capture.lane_jpeg, mime_type="image/jpeg"))
+                parts.append(types.Part.from_text(text="Imagem 2: Recorte ampliado do minimapa."))
+                parts.append(types.Part.from_bytes(data=capture.minimap_jpeg, mime_type="image/jpeg"))
+
         if audio_wav is not None:
-            parts.append(types.Part.from_text(text="Áudio com a pergunta falada pelo jogador:"))
+            parts.append(types.Part.from_text(text="Áudio com a fala do jogador:"))
             parts.append(types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"))
         return parts
 
-    def _generate(
-        self,
-        contents: list[Any],
-        thinking_level: str,
-        json_mode: bool = False,
-    ) -> str:
+    def _make_config(self, thinking_level: str, json_mode: bool, use_thinking: bool) -> Any:
         from google.genai import types
 
+        kwargs: dict[str, Any] = {"system_instruction": self._system_prompt}
+        if json_mode:
+            kwargs["response_mime_type"] = "application/json"
+        if use_thinking:
+            try:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+            except Exception:
+                pass
+        return types.GenerateContentConfig(**kwargs)
+
+    def _generate(self, contents: list[Any], thinking_level: str, json_mode: bool = False) -> str:
         client = self._get_client()
-
-        def _make_config(use_thinking: bool) -> Any:
-            kwargs: dict[str, Any] = {
-                "system_instruction": self._system_prompt,
-            }
-            if json_mode:
-                kwargs["response_mime_type"] = "application/json"
-            if use_thinking:
-                try:
-                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
-                except Exception:
-                    pass
-            return types.GenerateContentConfig(**kwargs)
-
         try:
             response = client.models.generate_content(
                 model=self.config.gemini_model,
                 contents=contents,
-                config=_make_config(self._thinking_supported),
+                config=self._make_config(thinking_level, json_mode, self._thinking_supported),
             )
             return (getattr(response, "text", None) or "").strip()
         except Exception as exc:
             msg = str(exc)
-            # Se der limite de taxa (429), aplica pausa automática sem travar o app
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "QUOTA" in msg.upper():
                 self._rate_limit_until = time.monotonic() + 45.0
                 raise RuntimeError("Limite temporário da API atingido (429). Pausando avisos por 45s.") from exc
 
-            # Fallback automático se o modelo/SDK não aceitar o parâmetro thinking_level
             if self._thinking_supported and ("thinking" in msg.lower() or "400" in msg):
                 self._thinking_supported = False
                 response = client.models.generate_content(
                     model=self.config.gemini_model,
                     contents=contents,
-                    config=_make_config(False),
+                    config=self._make_config(thinking_level, json_mode, False),
                 )
                 return (getattr(response, "text", None) or "").strip()
+            raise
+
+    def _generate_stream(
+        self,
+        contents: list[Any],
+        thinking_level: str,
+        on_sentence: Callable[[str], None] | None = None,
+    ) -> str:
+        """Usa generate_content_stream e dispara TTS assim que a 1ª frase fica pronta."""
+        client = self._get_client()
+        stream_fn = getattr(client.models, "generate_content_stream", None)
+        if stream_fn is None or on_sentence is None:
+            full = self._generate(contents, thinking_level=thinking_level, json_mode=False)
+            if full and on_sentence is not None and "SILENCIO" not in full.upper():
+                on_sentence(full)
+            return full
+
+        def _consume(use_thinking: bool) -> str:
+            buf = ""
+            full_parts: list[str] = []
+            emitted_any = False
+            for chunk in stream_fn(
+                model=self.config.gemini_model,
+                contents=contents,
+                config=self._make_config(thinking_level, False, use_thinking),
+            ):
+                piece = getattr(chunk, "text", None) or ""
+                if not piece:
+                    continue
+                full_parts.append(piece)
+                buf += piece
+                if "SILENCIO" in buf.upper():
+                    continue
+                ready, buf = split_ready_sentences(buf)
+                for sentence in ready:
+                    emitted_any = True
+                    on_sentence(sentence)
+
+            full_text = "".join(full_parts).strip()
+            if "SILENCIO" in full_text.upper():
+                return ""
+            tail = buf.strip()
+            if tail:
+                on_sentence(tail)
+            elif not emitted_any and full_text:
+                on_sentence(full_text)
+            return full_text
+
+        try:
+            return _consume(self._thinking_supported)
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "QUOTA" in msg.upper():
+                self._rate_limit_until = time.monotonic() + 45.0
+                raise RuntimeError("Limite temporário da API atingido (429).") from exc
+            if self._thinking_supported and ("thinking" in msg.lower() or "400" in msg):
+                self._thinking_supported = False
+                return _consume(False)
             raise
 
     def proactive_check(
@@ -226,25 +339,39 @@ class GeminiBrain:
         trigger: CoachTrigger,
         objectives_text: str,
         capture: ScreenCapture | None = None,
+        map_memory: str = "",
         force_speak: bool = False,
     ) -> CoachDecision:
-        """Avalia estado + visão e decide se o Jarvis deve falar agora."""
+        """Avalia estado + visão temporal (2 frames) e decide se o Jarvis deve falar agora."""
         if self._is_rate_limited() and not force_speak:
+            return CoachDecision(speak=False, text="")
+
+        # Tela completamente parada (menu/pausa/loading) no check-in periódico -> pula sem gastar cota!
+        if (
+            trigger.kind == "WAVE_CHECK"
+            and not force_speak
+            and capture is not None
+            and capture.prev_lane_jpeg is not None
+            and capture.motion_score < 1.0
+        ):
             return CoachDecision(speak=False, text="")
 
         silence_rule = (
             'O jogador pediu uma análise manual agora — responda sempre com "falar": true e uma call objetiva.'
             if force_speak
             else (
-                'Se não houver nada realmente novo ou útil para dizer agora (ou se a tela estiver em menu/base '
+                'Se não houver nada realmente novo ou útil para dizer agora (ou se a tela estiver em menu/loja/base '
                 'e o gatilho for WAVE_CHECK), responda {"falar": false, "prioridade": "normal", "fala": ""}.'
             )
         )
 
+        map_block = f"\n{map_memory}" if map_memory else ""
+        mid_intel = analyze_matchup_and_threats(snapshot, ddragon=self._ddragon)
+        intel_block = f"\n\nINTELIGÊNCIA TÁTICA MID:\n{mid_intel}" if mid_intel else ""
         prompt = (
             f"GATILHO: {trigger.kind}\n"
             f"INSTRUÇÃO DO GATILHO: {trigger.reason}\n\n"
-            f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}\n\n"
+            f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}{map_block}{intel_block}\n\n"
             f"SUAS ÚLTIMAS FALAS (não repita a mesma coisa):\n{self._recent_memory_block()}\n\n"
             f"{silence_rule}\n"
             'Responda ESTRITAMENTE em JSON válido com este formato:\n'
@@ -268,33 +395,99 @@ class GeminiBrain:
         snapshot: GameSnapshot | None,
         objectives_text: str = "",
         capture: ScreenCapture | None = None,
+        map_memory: str = "",
+        draft: DraftSnapshot | None = None,
+        hands_free_wake_word: bool = False,
+        on_sentence: Callable[[str], None] | None = None,
     ) -> str:
-        """Ouve o áudio gravado do jogador, vê a tela/partida e responde em PT-BR."""
+        """Ouve o áudio do jogador, vê a tela/partida e responde com streaming por frase."""
         if snapshot is not None:
+            map_block = f"\n{map_memory}" if map_memory else ""
+            mid_intel = analyze_matchup_and_threats(snapshot, ddragon=self._ddragon)
+            intel_block = f"\n\nINTELIGÊNCIA TÁTICA MID:\n{mid_intel}" if mid_intel else ""
             context_block = (
-                f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}\n\n"
+                f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}{map_block}{intel_block}\n\n"
                 f"SUAS ÚLTIMAS FALAS:\n{self._recent_memory_block()}"
             )
+        elif draft is not None:
+            context_block = f"ESTADO DO CHAMP SELECT:\n{draft.to_prompt_context()}"
         else:
             context_block = (
-                "O jogador NÃO está dentro da partida ainda (pode estar no Champ Select, tela de carregamento "
-                "ou lobby do LoL). Use a imagem da tela se ela mostrar o draft/runas para responder."
+                "O jogador NÃO está dentro da partida ainda (pode estar no Champ Select ou lobby). "
+                "Use a imagem da tela se ela mostrar o draft/runas para responder."
             )
 
+        wake_rule = (
+            "MODO MÃOS-LIVRES ATIVO: só responda se o jogador chamou 'Jarvis' ou fez uma pergunta clara sobre o jogo. "
+            "Se for ruído de fundo, tosse ou conversa aleatória que não é com você, responda EXATAMENTE: SILENCIO.\n"
+            if hands_free_wake_word
+            else "Se o áudio estiver mudo ou inaudível, diga apenas: Não consegui ouvir direito, pode repetir?\n"
+        )
+
         prompt = (
-            "O jogador segurou o botão de voz e fez uma pergunta direta para você (Jarvis).\n"
+            "O jogador falou com você (Jarvis).\n"
             "Ouça o áudio anexo e responda em português do Brasil com NO MÁXIMO 2 frases curtas, "
-            "diretas e acionáveis (sem markdown, sem listas, texto pronto para ser falado em voz alta).\n"
-            "Se o áudio estiver mudo ou inaudível, diga apenas: Não consegui ouvir direito, pode repetir?\n\n"
+            "diretas e acionáveis (texto limpo pronto para ser falado em voz alta, sem markdown).\n"
+            f"{wake_rule}\n"
             f"{context_block}"
         )
 
         parts = self._build_parts(prompt, capture=capture, audio_wav=audio_wav)
-        reply = self._generate(parts, thinking_level=self.config.thinking_voice, json_mode=False)
-        if reply:
+        reply = self._generate_stream(
+            parts,
+            thinking_level=self.config.thinking_voice,
+            on_sentence=on_sentence,
+        )
+        if reply and "SILENCIO" not in reply.upper():
             tag = snapshot.clock if snapshot else "lobby"
             self._recent_calls.append(f"[{tag} Q&A] {reply}")
+            return reply
+        return ""
+
+    def advise_champ_select(self, draft: DraftSnapshot, capture: ScreenCapture | None = None) -> str:
+        """Gera orientação curta (1-2 frases) automática durante o Champ Select respeitando a pool."""
+        pool_note = analyze_draft_for_pool(
+            my_champion=draft.my_champion,
+            enemy_champions=tuple(e.champion_name for e in draft.enemies if e.champion_name),
+            bans=draft.bans,
+            main_champion=self.config.main_champion,
+            backup_champions=self.config.backup_champions,
+            ddragon=self._ddragon,
+        )
+        prompt = (
+            "Você está acompanhando o Champ Select do jogador como coach Challenger de Mid.\n"
+            f"{draft.to_prompt_context()}\n"
+            f"{pool_note}\n\n"
+            "Dê uma orientação cirúrgica de 1 a 2 frases curtas em PT-BR: se ele ainda não escolheu, diga "
+            "exatamente qual campeão da pool dele escolher (Irelia se livre, ou Akali vs Ahri se Irelia banida); "
+            "se já escolheu, dê a dica principal de runa/feitiço (TP vs Ignite) e plano de wave nos níveis 1 a 3."
+        )
+        parts = self._build_parts(prompt, capture=capture)
+        reply = self._generate(parts, thinking_level=self.config.thinking_proactive, json_mode=False)
+        if reply:
+            self._recent_calls.append(f"[draft] {reply}")
         return reply
+
+    def build_pregame_scouting_brief(self, draft: DraftSnapshot) -> str:
+        """Gera um dossiê tático enxuto (4 linhas) no fim do draft para alimentar o Gemini Live na partida."""
+        pool_note = analyze_draft_for_pool(
+            my_champion=draft.my_champion,
+            enemy_champions=tuple(e.champion_name for e in draft.enemies if e.champion_name),
+            bans=draft.bans,
+            main_champion=self.config.main_champion,
+            backup_champions=self.config.backup_champions,
+            ddragon=self._ddragon,
+        )
+        prompt = (
+            "Prepare um dossiê ultra-enxuto (máximo 4 linhas curtas, estilo notas de coach Challenger) "
+            "para você mesmo consultar durante a partida que vai começar:\n"
+            f"{draft.to_prompt_context()}\n"
+            f"{pool_note}\n\n"
+            "Inclua apenas: 1) Plano níveis 1-3 da wave no Mid; 2) Principal condição de vitória do Mid; "
+            "3) Ameaça de gank/comp inimiga; 4) Item situacional chave se o inimigo ficar forte."
+        )
+        parts = self._build_parts(prompt)
+        return self._generate(parts, thinking_level=self.config.thinking_proactive, json_mode=False)
 
     def generate_postgame_report(
         self,
@@ -319,7 +512,6 @@ class GeminiBrain:
         parts = self._build_parts(prompt)
         raw = self._generate(parts, thinking_level=self.config.thinking_postgame, json_mode=True)
 
-        # Parse seguro
         cleaned = raw.strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)

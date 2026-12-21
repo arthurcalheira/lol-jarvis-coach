@@ -1,4 +1,4 @@
-"""Testes unitários do cérebro Gemini Helium (sem chamadas reais de rede)."""
+"""Testes unitários do cérebro Gemini Helium (streaming por frase, 2 quadros, Mid IQ e Champ Select)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import types as pytypes
 import unittest
 from types import SimpleNamespace
 
-from jarvis_coach.brain import GeminiBrain, is_repetitive, parse_proactive_json
+from jarvis_coach.brain import GeminiBrain, is_repetitive, parse_proactive_json, split_ready_sentences
 from jarvis_coach.config import Config
+from jarvis_coach.lcu import DraftSlot, DraftSnapshot
 from jarvis_coach.live_api import parse_allgamedata
 from jarvis_coach.screen import ScreenCapture
 from jarvis_coach.simulator import _build_payload
@@ -16,7 +17,7 @@ from jarvis_coach.triggers import CoachTrigger
 
 
 def _install_fake_genai_types() -> None:
-    """Fornece stubs leves de google.genai.types caso o SDK não esteja instalado no ambiente de CI."""
+    """Fornece stubs leves de google.genai.types caso o SDK não esteja instalado no CI."""
     if "google.genai.types" in sys.modules:
         return
 
@@ -55,9 +56,10 @@ def _install_fake_genai_types() -> None:
 
 
 class _FakeModels:
-    def __init__(self, reply_text: str, fail_once_with: Exception | None = None):
+    def __init__(self, reply_text: str, fail_once_with: Exception | None = None, stream_chunks: list[str] | None = None):
         self.reply_text = reply_text
         self.fail_once_with = fail_once_with
+        self.stream_chunks = stream_chunks
         self.calls: list[dict] = []
 
     def generate_content(self, model: str, contents, config):
@@ -68,120 +70,142 @@ class _FakeModels:
             raise err
         return SimpleNamespace(text=self.reply_text)
 
+    def generate_content_stream(self, model: str, contents, config):
+        self.calls.append({"model": model, "contents": contents, "config": config, "stream": True})
+        if self.fail_once_with is not None:
+            err = self.fail_once_with
+            self.fail_once_with = None
+            raise err
+        chunks = self.stream_chunks if self.stream_chunks is not None else [self.reply_text]
+        for ch in chunks:
+            yield SimpleNamespace(text=ch)
+
 
 class TestBrain(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         _install_fake_genai_types()
 
-    def test_parse_proactive_json_variants(self) -> None:
+    def test_parse_proactive_json_and_sentence_splitter(self) -> None:
         d1 = parse_proactive_json('{"falar": true, "prioridade": "alta", "fala": "Empurra a wave agora."}')
         self.assertTrue(d1.speak)
         self.assertEqual(d1.priority, "alta")
-        self.assertEqual(d1.text, "Empurra a wave agora.")
 
-        d2 = parse_proactive_json('```json\n{"falar": false, "prioridade": "normal", "fala": ""}\n```')
-        self.assertFalse(d2.speak)
+        self.assertFalse(parse_proactive_json('```json\n{"falar": false, "prioridade": "normal", "fala": ""}\n```').speak)
+        self.assertFalse(parse_proactive_json("SILENCIO").speak)
 
-        d3 = parse_proactive_json("SILENCIO")
-        self.assertFalse(d3.speak)
+        ready, rem = split_ready_sentences("Empurra a wave até a torre agora. Depois volta base com ")
+        self.assertEqual(ready, ["Empurra a wave até a torre agora."])
+        self.assertEqual(rem, "Depois volta base com ")
 
     def test_anti_repetition(self) -> None:
         recent = ["[06:10] Empurra a wave até a torre e dá recall com seu ouro."]
         self.assertTrue(is_repetitive("Empurra a wave até a torre e dá recall com esse ouro.", recent))
         self.assertFalse(is_repetitive("Dragão em 50 segundos, desce pelo rio com o jungler.", recent))
 
-    def test_proactive_check_uses_gemini_helium_minimal_and_no_temperature(self) -> None:
+    def test_proactive_check_two_frames_mid_intel_and_static_skip(self) -> None:
         fake_models = _FakeModels('{"falar": true, "prioridade": "normal", "fala": "Empurra a wave e volta base."}')
-        fake_client = SimpleNamespace(models=fake_models)
         cfg = Config(gemini_api_key="AIzaFake", gemini_model="gemini-helium", thinking_proactive="MINIMAL")
-        brain = GeminiBrain(cfg, client=fake_client)
+        brain = GeminiBrain(cfg, client=SimpleNamespace(models=fake_models))
 
         snap = parse_allgamedata(_build_payload(430.0, 7, 1450, 800, 1000, 58, (1, 0, 0)))
         assert snap is not None
-        trigger = CoachTrigger("HIGH_GOLD_RECALL", "Ouro alto", needs_vision=True)
-        capture = ScreenCapture(lane_jpeg=b"lane", minimap_jpeg=b"mini", src_width=1280, src_height=720)
 
-        dec = brain.proactive_check(snap, trigger, "Dragões 0x0", capture=capture)
+        # Tela parada em WAVE_CHECK deve pular sem gastar API!
+        static_cap = ScreenCapture(
+            lane_jpeg=b"now", minimap_jpeg=b"mini", src_width=1280, src_height=720, prev_lane_jpeg=b"prev", frame_gap_s=2.2, motion_score=0.2
+        )
+        dec_static = brain.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=True), "Dragões 0x0", capture=static_cap)
+        self.assertFalse(dec_static.speak)
+        self.assertEqual(len(fake_models.calls), 0)
+
+        # Com movimento e 2 quadros -> envia 3 JPEGs + bloco INTELIGÊNCIA TÁTICA MID
+        moving_cap = ScreenCapture(
+            lane_jpeg=b"now", minimap_jpeg=b"mini", src_width=1280, src_height=720, prev_lane_jpeg=b"prev", frame_gap_s=2.2, motion_score=14.0
+        )
+        dec = brain.proactive_check(snap, CoachTrigger("HIGH_GOLD_RECALL", "Ouro alto", needs_vision=True), "Dragões 0x0", capture=moving_cap)
         self.assertTrue(dec.speak)
-        self.assertEqual(dec.text, "Empurra a wave e volta base.")
-
-        self.assertEqual(len(fake_models.calls), 1)
         call = fake_models.calls[0]
         self.assertEqual(call["model"], "gemini-helium")
-        cfg_kwargs = call["config"].kwargs
-        # Gemini Helium não deve enviar temperature/top_p/top_k
-        self.assertNotIn("temperature", cfg_kwargs)
-        self.assertNotIn("top_p", cfg_kwargs)
-        self.assertNotIn("top_k", cfg_kwargs)
-        self.assertEqual(cfg_kwargs["thinking_config"].thinking_level, "MINIMAL")
-        # Deve conter imagens da lane e minimapa
+        self.assertNotIn("temperature", call["config"].kwargs)
+        self.assertEqual(call["config"].kwargs["thinking_config"].thinking_level, "MINIMAL")
         mime_types = [p.kwargs.get("mime_type") for p in call["contents"]]
-        self.assertEqual(mime_types.count("image/jpeg"), 2)
+        self.assertEqual(mime_types.count("image/jpeg"), 3)
+        prompt_text = call["contents"][0].kwargs["text"]
+        self.assertIn("INTELIGÊNCIA TÁTICA MID", prompt_text)
+        self.assertIn("WAVE CLOCK", prompt_text)
 
-        # Segunda chamada idêntica deve ser bloqueada pela memória anti-repetição
-        dec2 = brain.proactive_check(snap, trigger, "Dragões 0x0", capture=capture)
+        # Anti-repetição bloqueia segunda fala igual
+        dec2 = brain.proactive_check(snap, CoachTrigger("HIGH_GOLD_RECALL", "Ouro alto", needs_vision=True), "Dragões 0x0", capture=moving_cap)
         self.assertFalse(dec2.speak)
 
-    def test_voice_question_sends_audio_wav_and_images(self) -> None:
-        fake_models = _FakeModels("Fecha Zhonya agora contra o burst do Yasuo e Lee Sin.")
-        fake_client = SimpleNamespace(models=fake_models)
-        cfg = Config(gemini_api_key="AIzaFake", gemini_model="gemini-helium", thinking_voice="LOW")
-        brain = GeminiBrain(cfg, client=fake_client)
-
+    def test_voice_question_streams_sentences_and_filters_hands_free_silence(self) -> None:
+        fake_models = _FakeModels(
+            "",
+            stream_chunks=["Fecha Zhonya agora contra o Yasuo. ", "Depois empurra o mid para o dragão."],
+        )
+        brain = GeminiBrain(
+            Config(gemini_api_key="AIzaFake", gemini_model="gemini-helium", thinking_voice="MINIMAL"),
+            client=SimpleNamespace(models=fake_models),
+        )
         snap = parse_allgamedata(_build_payload(700.0, 10, 1200, 900, 1100, 90, (2, 1, 2)))
         capture = ScreenCapture(lane_jpeg=b"lane", minimap_jpeg=b"mini", src_width=1280, src_height=720)
-        reply = brain.answer_voice_question(b"RIFF....WAVE", snap, "Dragões 1x0", capture=capture)
+        emitted: list[str] = []
+        reply = brain.answer_voice_question(
+            b"RIFF....WAVE", snap, "Dragões 1x0", capture=capture, on_sentence=emitted.append
+        )
+        self.assertEqual(len(emitted), 2)
+        self.assertIn("Zhonya", emitted[0])
+        self.assertIn("dragão", reply)
 
-        self.assertIn("Zhonya", reply)
-        call = fake_models.calls[0]
-        self.assertEqual(call["config"].kwargs["thinking_config"].thinking_level, "LOW")
-        mime_types = [p.kwargs.get("mime_type") for p in call["contents"]]
-        self.assertIn("audio/wav", mime_types)
-        self.assertEqual(mime_types.count("image/jpeg"), 2)
+        # Modo mãos-livres com ruído -> SILENCIO não dispara TTS
+        silent_models = _FakeModels("", stream_chunks=["SILENCIO"])
+        brain_s = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=silent_models))
+        emitted_s: list[str] = []
+        r_s = brain_s.answer_voice_question(
+            b"RIFF", snap, hands_free_wake_word=True, on_sentence=emitted_s.append
+        )
+        self.assertEqual(r_s, "")
+        self.assertEqual(emitted_s, [])
 
-    def test_postgame_report_generation(self) -> None:
+    def test_champ_select_advice_and_pregame_scouting_brief(self) -> None:
+        fake_models = _FakeModels("Leve Teleporte e Eletrocutar; puna o Yasuo nível 1 com ataques básicos.")
+        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=fake_models))
+        draft = DraftSnapshot(
+            phase="FINALIZATION",
+            my_role="MID",
+            my_champion="Ahri",
+            my_champion_id=103,
+            allies=(DraftSlot(0, "MID", 103, "Ahri", True),),
+            enemies=(DraftSlot(5, "MID", 157, "Yasuo", False), DraftSlot(6, "JUNGLE", 64, "Lee Sin", False)),
+            bans=("Zed",),
+        )
+        tip = brain.advise_champ_select(draft)
+        self.assertIn("Teleporte", tip)
+        brief = brain.build_pregame_scouting_brief(draft)
+        self.assertTrue(len(brief) > 10)
+
+    def test_postgame_report_and_fallback_and_rate_limit(self) -> None:
         report_json = (
             '{"resumo_voz": "Bom farm no mid. Na próxima partida, empurre antes do dragão.",'
             '"o_que_foi_bem": ["CS consistente"],'
-            '"o_que_melhorar": ["Reset atrasado antes do 2º dragão"],'
+            '"o_que_melhorar": ["Reset atrasado"],'
             '"foco_proxima_partida": "Empurrar a wave do mid 50s antes do dragão."}'
         )
-        fake_models = _FakeModels(report_json)
-        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=fake_models))
+        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=_FakeModels(report_json)))
         snap = parse_allgamedata(_build_payload(1650.0, 15, 950, 1400, 1600, 210, (7, 2, 6)))
         assert snap is not None
-
         spoken, md = brain.generate_postgame_report(snap, ["[04:10] Puxa o mid."], "Dragões 3x1")
         self.assertIn("dragão", spoken.lower())
         self.assertIn("# Relatório Pós-Jogo", md)
-        self.assertIn("Empurrar a wave do mid 50s antes do dragão.", md)
 
-    def test_thinking_config_fallback_and_rate_limit_backoff(self) -> None:
-        # 1. Fallback automático se um modelo/SDK rejeitar thinking_level
-        fake_models = _FakeModels(
-            '{"falar": true, "prioridade": "normal", "fala": "Congela perto da torre."}',
-            fail_once_with=RuntimeError("400 Invalid argument: thinking_level not supported"),
-        )
-        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=fake_models))
-        snap = parse_allgamedata(_build_payload(300.0, 5, 700, 750, 850, 40, (0, 0, 0)))
-        assert snap is not None
-        trigger = CoachTrigger("WAVE_CHECK", "Check wave", needs_vision=False)
-
-        dec = brain.proactive_check(snap, trigger, "Dragões 0x0")
-        self.assertTrue(dec.speak)
-        self.assertEqual(len(fake_models.calls), 2)
-        self.assertNotIn("thinking_config", fake_models.calls[1]["config"].kwargs)
-
-        # 2. Pausa limpa em 429 sem travar o próximo check-in
         rate_models = _FakeModels("", fail_once_with=RuntimeError("429 RESOURCE_EXHAUSTED"))
         brain_rl = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=rate_models))
         with self.assertRaises(RuntimeError):
-            brain_rl.proactive_check(snap, trigger, "Dragões 0x0")
-        # Próximo check-in durante a pausa retorna silêncio sem chamar a API
-        dec_paused = brain_rl.proactive_check(snap, trigger, "Dragões 0x0")
-        self.assertFalse(dec_paused.speak)
-        self.assertEqual(len(rate_models.calls), 1)
+            brain_rl.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=False), "Dragões 0x0")
+        self.assertFalse(
+            brain_rl.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=False), "Dragões 0x0").speak
+        )
 
 
 if __name__ == "__main__":

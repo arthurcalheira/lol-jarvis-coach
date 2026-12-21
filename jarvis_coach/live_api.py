@@ -79,6 +79,7 @@ class PlayerInfo:
     items: tuple[ItemInfo, ...]
     spells: tuple[str, str]
     is_me: bool = False
+    raw_champion_name: str = ""
 
     @property
     def item_gold_total(self) -> int:
@@ -133,6 +134,14 @@ class GameSnapshot:
     enemy_jungler: PlayerInfo | None
     ally_jungler: PlayerInfo | None
     events: tuple[GameEvent, ...]
+    my_keystone: str = ""
+    my_attack_range: float = 0.0
+    my_ap: float = 0.0
+    my_ad: float = 0.0
+    my_ability_haste: float = 0.0
+    my_armor: float = 0.0
+    my_mr: float = 0.0
+    my_move_speed: float = 0.0
 
     @property
     def clock(self) -> str:
@@ -169,11 +178,13 @@ class GameSnapshot:
         return "late_game"
 
     def to_compact_context(self, objectives_summary: str = "") -> str:
-        """Gera um resumo enxuto (~250-350 tokens) para enviar ao Gemini Helium."""
+        """Gera um resumo enxuto (~250-350 tokens) para enviar ao Gemini Live / Helium."""
+        keystone_part = f" | Runa: {self.my_keystone}" if self.my_keystone else ""
+        ab_str = "/".join(f"{k}{self.my_abilities.get(k, 0)}" for k in ("Q", "W", "E", "R"))
         lines: list[str] = [
             f"Tempo: {self.clock} | Fase: {self.phase} | Modo: {self.game_mode} | {self.side_pt}",
             (
-                f"VOCÊ ({self.me.position or 'MID'}): {self.me.champion} nv{self.me.level} | "
+                f"VOCÊ ({self.me.position or 'MID'}): {self.me.champion} nv{self.me.level} ({ab_str}){keystone_part} | "
                 f"Vida {int(self.hp_pct * 100)}% ({int(self.my_hp)}/{int(self.my_max_hp)}) | "
                 f"{self.my_resource_type} {int(self.resource_pct * 100)}% | "
                 f"Ouro no bolso: {int(self.my_gold)}g | CS: {self.me.cs} ({self.cs_per_min}/min) | "
@@ -187,7 +198,8 @@ class GameSnapshot:
             opp_status = f"MORTO ({int(opp.respawn_timer)}s)" if opp.is_dead else "vivo"
             lines.append(
                 f"OPONENTE DE ROTA: {opp.champion} nv{opp.level} ({opp_status}) | "
-                f"CS: {opp.cs} | KDA: {opp.kda_str} | Itens: {opp.short_items_str()}"
+                f"CS: {opp.cs} | KDA: {opp.kda_str} | Feitiços: {', '.join(s for s in opp.spells if s)} | "
+                f"Itens: {opp.short_items_str()}"
             )
 
         if self.enemy_jungler:
@@ -310,6 +322,7 @@ def _parse_player(raw: dict[str, Any], is_me: bool) -> PlayerInfo:
         items=tuple(items_list),
         spells=(s1, s2),
         is_me=is_me,
+        raw_champion_name=str(raw.get("rawChampionName", "") or ""),
     )
 
 
@@ -366,6 +379,7 @@ def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> G
             items=me.items,
             spells=me.spells,
             is_me=True,
+            raw_champion_name=me.raw_champion_name,
         )
         players[me_idx] = me
 
@@ -378,6 +392,10 @@ def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> G
     for key in ("Q", "W", "E", "R"):
         ab = abilities_raw.get(key) or {}
         my_abilities[key] = int(ab.get("abilityLevel", 0) or 0)
+
+    full_runes = active.get("fullRunes") or {}
+    keystone_obj = full_runes.get("keystone") or {}
+    my_keystone = str(keystone_obj.get("displayName", "") or "")
 
     events: list[GameEvent] = []
     for ev in events_raw:
@@ -416,6 +434,14 @@ def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> G
         enemy_jungler=_find_jungler(enemies),
         ally_jungler=_find_jungler(allies),
         events=tuple(events),
+        my_keystone=my_keystone,
+        my_attack_range=float(stats.get("attackRange", 0.0) or 0.0),
+        my_ap=float(stats.get("abilityPower", 0.0) or 0.0),
+        my_ad=float(stats.get("attackDamage", 0.0) or 0.0),
+        my_ability_haste=float(stats.get("abilityHaste", 0.0) or 0.0),
+        my_armor=float(stats.get("armor", 0.0) or 0.0),
+        my_mr=float(stats.get("magicResist", 0.0) or 0.0),
+        my_move_speed=float(stats.get("moveSpeed", 0.0) or 0.0),
     )
 
 

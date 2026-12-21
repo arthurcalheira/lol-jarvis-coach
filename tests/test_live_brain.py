@@ -1,0 +1,251 @@
+"""Testes unitários do GeminiLiveSession (gemini-live-1 GA, tools, Google Search, barge-in e fallback)."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+import types as pytypes
+import unittest
+from types import SimpleNamespace
+
+from jarvis_coach.audio_in import encode_pcm16_wav
+from jarvis_coach.config import Config
+from jarvis_coach.live_brain import GeminiLiveSession, build_live_connect_config, extract_wav_pcm
+from jarvis_coach.screen import ScreenCapture
+
+
+def _ensure_fake_live_types() -> None:
+    google_mod = sys.modules.setdefault("google", pytypes.ModuleType("google"))
+    genai_mod = sys.modules.setdefault("google.genai", pytypes.ModuleType("google.genai"))
+    types_mod = sys.modules.setdefault("google.genai.types", pytypes.ModuleType("google.genai.types"))
+
+    class _Box:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class _Part(_Box):
+        @classmethod
+        def from_text(cls, text: str):
+            return cls(text=text)
+
+        @classmethod
+        def from_bytes(cls, data: bytes, mime_type: str):
+            return cls(data=data, mime_type=mime_type)
+
+    for name in (
+        "PrebuiltVoiceConfig",
+        "VoiceConfig",
+        "SpeechConfig",
+        "AudioTranscriptionConfig",
+        "SlidingWindow",
+        "ContextWindowCompressionConfig",
+        "SessionResumptionConfig",
+        "ThinkingConfig",
+        "LiveConnectConfig",
+        "Blob",
+        "Content",
+        "FunctionResponse",
+    ):
+        if not hasattr(types_mod, name):
+            setattr(types_mod, name, type(name, (_Box,), {}))
+
+    if not hasattr(types_mod, "Part"):
+        types_mod.Part = _Part  # type: ignore[attr-defined]
+
+    genai_mod.types = types_mod  # type: ignore[attr-defined]
+    google_mod.genai = genai_mod  # type: ignore[attr-defined]
+
+
+class _FakePCMPlayer:
+    def __init__(self) -> None:
+        self.pushed: list[bytes] = []
+        self.cleared = 0
+        self.closed = False
+
+    @property
+    def is_playing(self) -> bool:
+        return False
+
+    def push_pcm(self, data: bytes) -> None:
+        self.pushed.append(data)
+
+    def clear(self) -> None:
+        self.cleared += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeAsyncSession:
+    def __init__(self, incoming_batches: list[list[object]]) -> None:
+        self.incoming_batches = list(incoming_batches)
+        self.realtime_inputs: list[dict] = []
+        self.client_contents: list[dict] = []
+        self.tool_responses: list[list] = []
+
+    async def send_realtime_input(self, **kwargs) -> None:
+        self.realtime_inputs.append(kwargs)
+
+    async def send_client_content(self, **kwargs) -> None:
+        self.client_contents.append(kwargs)
+
+    async def send_tool_response(self, function_responses) -> None:
+        self.tool_responses.append(list(function_responses))
+
+    async def receive(self):
+        if self.incoming_batches:
+            batch = self.incoming_batches.pop(0)
+            for msg in batch:
+                await asyncio.sleep(0.01)
+                yield msg
+        else:
+            await asyncio.sleep(0.05)
+
+
+class _FakeConnectCM:
+    def __init__(self, session_or_exc):
+        self._obj = session_or_exc
+
+    async def __aenter__(self):
+        if isinstance(self._obj, Exception):
+            raise self._obj
+        return self._obj
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestLiveBrain(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _ensure_fake_live_types()
+
+    def test_build_live_connect_config_rules_across_models(self) -> None:
+        cfg = Config(gemini_api_key="AIzaFake")
+
+        # 1. gemini-live-1: thinking_level=MINIMAL + Google Search + tools + compression + resumption
+        c1 = build_live_connect_config(cfg, "gemini-live-1", resumption_handle="hdl-1")
+        self.assertEqual(getattr(c1.kwargs["thinking_config"], "thinking_level", None), "MINIMAL")
+        self.assertEqual(getattr(c1.kwargs["session_resumption"], "handle", None), "hdl-1")
+        self.assertIn("context_window_compression", c1.kwargs)
+        tools = c1.kwargs["tools"]
+        self.assertTrue(any("google_search" in t for t in tools))
+        self.assertTrue(any("function_declarations" in t for t in tools))
+
+        # 2. gemini-3.8-live: NUNCA deve enviar thinking_level nem google_search (evita erro 1007!)
+        c38 = build_live_connect_config(cfg, "gemini-3.8-live")
+        self.assertNotIn("thinking_config", c38.kwargs)
+        tools38 = c38.kwargs.get("tools", [])
+        self.assertFalse(any("google_search" in t for t in tools38))
+
+    def test_extract_wav_pcm(self) -> None:
+        raw = b"\x01\x02" * 400
+        wav = encode_pcm16_wav(raw, sample_rate=16000)
+        pcm, rate = extract_wav_pcm(wav)
+        self.assertEqual(rate, 16000)
+        self.assertEqual(pcm, raw)
+
+    def test_live_session_audio_barge_in_tool_calls_and_frame_separation(self) -> None:
+        cap_for_tool = ScreenCapture(lane_jpeg=b"tool_lane", minimap_jpeg=b"tool_mini", src_width=1280, src_height=720)
+        incoming = [
+            [
+                # 1. Server pede tool call `olhar_tela_agora`
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[SimpleNamespace(name="olhar_tela_agora", id="call-1", args={})]
+                    )
+                ),
+                # 2. Server envia áudio + transcrição + resumption handle
+                SimpleNamespace(
+                    session_resumption_update=SimpleNamespace(resumable=True, new_handle="res-abc"),
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x10\x20" * 50))]
+                        ),
+                        input_transcription=SimpleNamespace(text="puxo ou congelo"),
+                        output_transcription=SimpleNamespace(text="Empurra a wave agora."),
+                        turn_complete=True,
+                    ),
+                ),
+                # 3. Server sinaliza barge-in interrupted
+                SimpleNamespace(
+                    server_content=SimpleNamespace(interrupted=True, turn_complete=False)
+                ),
+            ]
+        ]
+        fake_session = _FakeAsyncSession(incoming)
+        connect_calls: list[dict] = []
+
+        def _connect(model, config):
+            connect_calls.append({"model": model, "config": config})
+            return _FakeConnectCM(fake_session)
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_connect)))
+        fake_player = _FakePCMPlayer()
+        transcripts: list[str] = []
+        user_transcripts: list[str] = []
+
+        session = GeminiLiveSession(
+            config=Config(gemini_api_key="AIzaFake"),
+            on_transcript=transcripts.append,
+            on_user_transcript=user_transcripts.append,
+            tool_handlers={"olhar_tela_agora": lambda _args: ("Frame enviado.", cap_for_tool)},
+            client=fake_client,
+            pcm_player=fake_player,  # type: ignore[arg-type]
+        )
+        try:
+            self.assertTrue(session.start(connect_timeout_s=3.0))
+            # send_realtime_frame NÃO deve chamar send_client_content (seguro durante áudio PTT)
+            session.send_realtime_frame(cap_for_tool)
+            session.sync_idle_context("Telemetria silenciosa")
+            time.sleep(0.25)
+
+            self.assertEqual(connect_calls[0]["model"], "gemini-live-1")
+            self.assertGreaterEqual(len(fake_player.pushed), 1)
+            self.assertGreaterEqual(fake_player.cleared, 1)
+            self.assertEqual(transcripts, ["Empurra a wave agora."])
+            self.assertEqual(user_transcripts, ["puxo ou congelo"])
+            self.assertEqual(session._resumption_handle, "res-abc")
+            # Tool call respondeu e enviou os 2 frames do tool
+            self.assertEqual(len(fake_session.tool_responses), 1)
+            self.assertEqual(fake_session.tool_responses[0][0].kwargs["name"], "olhar_tela_agora")
+            self.assertEqual(len(fake_session.client_contents), 1)
+            self.assertGreaterEqual(len(fake_session.realtime_inputs), 4)
+        finally:
+            session.close()
+        self.assertTrue(fake_player.closed)
+
+    def test_progressive_fallback_on_1007_and_1008(self) -> None:
+        fake_session = _FakeAsyncSession([])
+        attempts: list[str] = []
+
+        def _connect(model, config):
+            attempts.append(model)
+            # 1ª tentativa (live-1 com search) falha 1007 -> desliga search
+            if len(attempts) == 1:
+                return _FakeConnectCM(RuntimeError("1007 Invalid argument: google_search"))
+            # 2ª tentativa (live-1 sem search) falha 1008 -> cai para gemini-4-live!
+            if len(attempts) == 2:
+                return _FakeConnectCM(RuntimeError("1008 model not found"))
+            return _FakeConnectCM(fake_session)
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_connect)))
+        session = GeminiLiveSession(
+            config=Config(gemini_api_key="AIzaFake", live_model="gemini-live-1", live_fallback_model="gemini-4-live"),
+            client=fake_client,
+            pcm_player=_FakePCMPlayer(),  # type: ignore[arg-type]
+        )
+        try:
+            self.assertTrue(session.start(connect_timeout_s=3.0))
+            self.assertEqual(session.active_model, "gemini-4-live")
+            self.assertEqual(attempts, ["gemini-live-1", "gemini-live-1", "gemini-4-live"])
+        finally:
+            session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from .config import Config
 from .live_api import GameSnapshot, format_clock
+from .mid_knowledge import analyze_wave_clock, get_champ_profile, has_spell
 
 DRAGON_FIRST_SPAWN_S = 300.0
 DRAGON_RESPAWN_S = 300.0
@@ -43,7 +44,7 @@ class ObjectiveWindow:
 
 @dataclass(frozen=True)
 class CoachTrigger:
-    kind: str  # MATCH_START, OBJECTIVE_SOON, HIGH_GOLD_RECALL, LOW_HP_DANGER, ENEMY_ITEM_SPIKE, DEATH_REVIEW, WAVE_CHECK
+    kind: str  # MATCH_START, FIRST_GANK_WINDOW, ENEMY_LEVEL6_DANGER, OBJECTIVE_SOON, ENEMY_ITEM_SPIKE, CANNON_RECALL_WINDOW, HIGH_GOLD_RECALL, LOW_HP_DANGER, BOT_TURRET_SIDE_SWAP, DEATH_REVIEW, WAVE_CHECK
     reason: str
     needs_vision: bool
     priority: str = "normal"  # "alta" ou "normal"
@@ -169,7 +170,12 @@ class TriggerEngine:
         self.objectives.reset()
         self._last_game_time_s: float = -1.0
         self._match_start_sent: bool = False
+        self._first_gank_warned: bool = False
+        self._enemy_lvl6_warned: bool = False
+        self._side_swap_warned: bool = False
         self._was_dead: bool = False
+        self._prev_gold: float = -1.0
+        self._fountain_guard_until_s: float = -1.0
         self._seen_enemy_completed_items: set[tuple[str, int]] = set()
         self._warned_objectives: set[str] = set()
 
@@ -190,6 +196,10 @@ class TriggerEngine:
             min_gap = max(10, min_gap // 2)
         return (now_s - self._last_spoken_game_s) >= min_gap
 
+    @property
+    def is_leaving_fountain(self) -> bool:
+        return self._last_game_time_s > 0 and self._last_game_time_s < self._fountain_guard_until_s
+
     def evaluate(self, snap: GameSnapshot) -> CoachTrigger | None:
         """Avalia o estado atual da partida e retorna um gatilho (ou None)."""
         now_s = snap.game_time_s
@@ -201,20 +211,28 @@ class TriggerEngine:
 
         self.objectives.update(snap)
 
-        # Ignora modos que não são Summoner's Rift nos gatilhos de wave/objetivos específicos,
-        # mantendo ainda death review e perguntas manuais.
+        # Detecta compra recente na base (ouro caiu >= 250g com vida quase cheia) ou respawn recente:
+        # pausa WAVE_CHECK por 16s para não gastar análise olhando a fonte!
+        if (
+            self._prev_gold >= 0
+            and not snap.me.is_dead
+            and (self._prev_gold - snap.my_gold) >= 250.0
+            and snap.hp_pct >= 0.90
+        ):
+            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
+        self._prev_gold = snap.my_gold
+
         is_sr = snap.game_mode.upper() in {"CLASSIC", "SWIFTPLAY", "PRACTICETOOL", "TUTORIAL_MODULE_1"}
 
         # 1. Plano de jogo inicial (Matchup Mid + junglers) entre 0:15 e 1:15
         if not self._match_start_sent and 15.0 <= now_s <= 75.0:
             self._match_start_sent = True
-            # Inicializa itens já vistos no começo
             self._record_enemy_items(snap)
             return CoachTrigger(
                 kind="MATCH_START",
                 reason=(
-                    "Início de partida. Dê um plano rápido de 2 frases para o Mid (níveis 1 a 3: "
-                    "puxar ou respeitar a wave, e qual lado cuidar do jungler inimigo)."
+                    "Início de partida. Dê um plano cirúrgico estilo Challenger em 2 frases para o Mid "
+                    "(corrida do nível 2 nas 2 primeiras waves, postura de troca/wave e qual lado cuidar do jungler inimigo)."
                 ),
                 needs_vision=False,
                 priority="alta",
@@ -222,7 +240,12 @@ class TriggerEngine:
 
         # 2. Revisão na tela de morte (melhor momento para falar sem atrapalhar!)
         just_died = snap.me.is_dead and not self._was_dead
+        just_respawned = (not snap.me.is_dead) and self._was_dead
         self._was_dead = snap.me.is_dead
+
+        if just_respawned:
+            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
+
         if just_died and snap.me.respawn_timer >= 8.0 and (now_s - self._last_death_review_s) >= 75.0:
             self._last_death_review_s = now_s
             return CoachTrigger(
@@ -239,7 +262,52 @@ class TriggerEngine:
         if snap.me.is_dead:
             return None
 
-        # 3. Alerta de objetivo próximo (45s a 75s antes de nascer) — foco em prioridade de Mid!
+        # 3. Janela do 1º gank da Season 2026 (02:20-02:55, quando a selva nasce ~30s mais cedo!)
+        if (
+            is_sr
+            and not self._first_gank_warned
+            and 140.0 <= now_s <= 175.0
+            and snap.enemy_jungler is not None
+            and not snap.enemy_jungler.is_dead
+            and self._can_speak(now_s, urgent=True)
+        ):
+            self._first_gank_warned = True
+            jg_name = snap.enemy_jungler.champion
+            jg_prof = get_champ_profile(jg_name, snap.enemy_jungler.raw_champion_name)
+            gank_style = "é ganker agressivo cedo" if jg_prof.early_ganker else "termina o primeiro clear agora"
+            return CoachTrigger(
+                kind="FIRST_GANK_WINDOW",
+                reason=(
+                    f"Janela crítica do 1º gank da Season 2026 (02:20-02:55): {jg_name} {gank_style}. "
+                    "Avise em 1 frase curta para colocar ward no rio/acampamento das galinhas e jogar colado no lado com visão."
+                ),
+                needs_vision=False,
+                priority="alta",
+            )
+
+        # 4. Oponente do Mid pegou nível 6 ANTES de você (perigo de Flash + Ult imediato!)
+        if (
+            is_sr
+            and not self._enemy_lvl6_warned
+            and snap.lane_opponent is not None
+            and not snap.lane_opponent.is_dead
+            and snap.lane_opponent.level >= 6
+            and snap.me.level < 6
+            and self._can_speak(now_s, urgent=True)
+        ):
+            self._enemy_lvl6_warned = True
+            opp_name = snap.lane_opponent.champion
+            return CoachTrigger(
+                kind="ENEMY_LEVEL6_DANGER",
+                reason=(
+                    f"ALERTA NÍVEL 6: {opp_name} acabou de bater nível 6 enquanto você ainda está nível {snap.me.level}. "
+                    "Avise imediatamente para respeitar distância e evitar all-in até você igualar o nível 6."
+                ),
+                needs_vision=False,
+                priority="alta",
+            )
+
+        # 5. Alerta de objetivo próximo (45s a 75s antes de nascer) — foco em prioridade de Mid!
         if is_sr and self._can_speak(now_s, urgent=True):
             for w in self.objectives.active_windows(now_s):
                 secs = w.seconds_until(now_s)
@@ -255,7 +323,35 @@ class TriggerEngine:
                         priority="alta",
                     )
 
-        # 4. Spike de item grande do oponente de rota ou jungler inimigo
+        # 6. Primeira torre do Bot caiu -> momento clássico de trocar Mid para Side Lane!
+        bot_turret_down = any(
+            ev.name == "TurretKilled" and "L0" in str(ev.extra.get("TurretKilled", ""))
+            for ev in snap.events
+        )
+        if (
+            is_sr
+            and not self._side_swap_warned
+            and bot_turret_down
+            and now_s >= 420.0
+            and self._can_speak(now_s, urgent=False)
+        ):
+            self._side_swap_warned = True
+            tp_rule = (
+                "como você tem Teleporte, vá para a side oposta ao próximo objetivo"
+                if has_spell(snap.me, "teleport", "teleporte")
+                else "sem Teleporte, vá para a side do mesmo lado do próximo objetivo"
+            )
+            return CoachTrigger(
+                kind="BOT_TURRET_SIDE_SWAP",
+                reason=(
+                    f"Uma torre da rota inferior caiu. Oriente o Mid em 1 frase sobre liberar o Mid para o ADC/Suporte "
+                    f"e rotacionar para a side lane ({tp_rule})."
+                ),
+                needs_vision=False,
+                priority="normal",
+            )
+
+        # 7. Spike de item grande do oponente de rota ou jungler inimigo
         new_spike = self._detect_new_enemy_spike(snap)
         if new_spike and self._can_speak(now_s, urgent=False) and (now_s - self._last_item_spike_s) >= 60.0:
             champ, item_name = new_spike
@@ -270,11 +366,37 @@ class TriggerEngine:
                 priority="normal",
             )
 
-        # 5. Ouro acumulado no bolso (hora de planejar crash de wave + recall limpo)
+        # 8. Janela perfeita de Crash + Recall na Wave de Canhão (estilo Challenger!)
+        wc = analyze_wave_clock(now_s)
+        if (
+            is_sr
+            and 180.0 <= now_s <= 900.0
+            and now_s >= self._fountain_guard_until_s
+            and snap.my_gold >= 900.0
+            and wc.next_is_cannon
+            and 14.0 <= wc.seconds_to_next_mid_meet <= 32.0
+            and self._can_speak(now_s, urgent=False)
+            and (now_s - self._last_gold_alert_s) >= 90.0
+        ):
+            self._last_gold_alert_s = now_s
+            self._last_wave_check_s = now_s
+            return CoachTrigger(
+                kind="CANNON_RECALL_WINDOW",
+                reason=(
+                    f"Janela perfeita de recall de canhão: próxima wave é de CANHÃO em {int(wc.seconds_to_next_mid_meet)}s "
+                    f"e você tem {int(snap.my_gold)}g no bolso. Olhe a wave e diga se deve empurrar rápido agora "
+                    f"e dar recall limpo sem perder minions."
+                ),
+                needs_vision=True,
+                priority="normal",
+            )
+
+        # 9. Ouro acumulado no bolso (hora de planejar crash de wave + recall limpo)
         gold_limit = self.config.high_gold_threshold
         if (
             is_sr
             and now_s >= 150.0
+            and now_s >= self._fountain_guard_until_s
             and snap.my_gold >= gold_limit
             and self._can_speak(now_s, urgent=False)
             and (now_s - self._last_gold_alert_s) >= 95.0
@@ -284,17 +406,18 @@ class TriggerEngine:
             return CoachTrigger(
                 kind="HIGH_GOLD_RECALL",
                 reason=(
-                    f"O jogador está com {int(snap.my_gold)} de ouro sem gastar. Olhe a wave na tela "
+                    f"O jogador está com {int(snap.my_gold)} de ouro sem gastar. Olhe os 2 quadros da wave "
                     f"e diga exatamente como preparar o recall (empurrar até a torre agora ou esperar a próxima wave)."
                 ),
                 needs_vision=True,
                 priority="normal",
             )
 
-        # 6. Vida baixa na lane (evitar morrer de bobeira por ganância)
+        # 10. Vida baixa na lane (evitar morrer de bobeira por ganância)
         if (
             is_sr
             and 120.0 <= now_s <= 960.0
+            and now_s >= self._fountain_guard_until_s
             and snap.hp_pct <= 0.34
             and snap.my_gold >= 600
             and self._can_speak(now_s, urgent=True)
@@ -311,7 +434,7 @@ class TriggerEngine:
                 priority="alta",
             )
 
-        # 7. Check-in proativo de wave + minimapa (o coração do "Jarvis Mid")
+        # 11. Check-in proativo de wave + minimapa (pula se acabou de sair da base/comprar item!)
         interval = (
             self.config.lane_check_interval_s
             if snap.phase == "early_lane"
@@ -321,15 +444,16 @@ class TriggerEngine:
             is_sr
             and self.config.enable_vision
             and now_s >= 95.0
+            and now_s >= self._fountain_guard_until_s
             and (now_s - self._last_wave_check_s) >= interval
             and self._can_speak(now_s, urgent=False)
         ):
             self._last_wave_check_s = now_s
             if snap.phase == "early_lane":
                 reason = (
-                    "Check-in proativo da fase de rotas (Mid). Analise a posição dos minions na tela "
-                    "e o minimapa: diga se deve puxar, fazer slow push, freezar, dar recall ou jogar "
-                    "colado no lado seguro — OU fique em silêncio se não houver nada útil/novo."
+                    "Check-in proativo da fase de rotas (Mid). Compare os 2 quadros da wave e o minimapa: "
+                    "veja para qual lado os minions estão andando e diga se deve puxar, fazer slow push, "
+                    "freezar, dar recall ou jogar colado no lado seguro — OU fique em silêncio se nada relevante mudou."
                 )
             else:
                 reason = (
