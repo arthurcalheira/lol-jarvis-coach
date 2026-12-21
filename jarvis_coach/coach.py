@@ -394,11 +394,13 @@ class JarvisCoach:
                 "PARTIDA",
                 f"Conectado! {snap.me.champion} ({snap.me.position}) vs {opp_name} | {snap.side_pt}",
             )
-            if self._using_live_voice and self.live_session is not None and self._pregame_scouting_brief:
-                self.live_session.sync_idle_context(
-                    f"[Dossiê pré-jogo da partida que acabou de começar]\n{self._pregame_scouting_brief}"
-                )
-                self._pregame_scouting_brief = ""
+            if self._using_live_voice and self.live_session is not None:
+                self.live_session.wake_up()
+                if self._pregame_scouting_brief:
+                    self.live_session.sync_idle_context(
+                        f"[Dossiê pré-jogo da partida que acabou de começar]\n{self._pregame_scouting_brief}"
+                    )
+                    self._pregame_scouting_brief = ""
             if self.config.enable_minimap_tracker and self.config.enable_vision:
                 self._start_minimap_tracker_for_match(snap)
 
@@ -569,6 +571,8 @@ class JarvisCoach:
         self._ptt_streaming_live = False
 
         if self._using_live_voice and self.live_session is not None:
+            # Acorda imediatamente se estava em standby (handshake ~250 ms acontece enquanto você começa a falar!)
+            self.live_session.wake_up()
             # Envia APENAS 1 frame 720p via send_realtime_input(video=...) (NUNCA send_client_content
             # em paralelo com áudio ao vivo!). Os dados exatos já estão em sync + tool calling.
             if self.config.enable_vision:

@@ -253,5 +253,52 @@ class TestLiveBrain(unittest.TestCase):
             session.close()
 
 
+    def test_inactivity_1008_enters_standby_and_wakes_on_demand_same_model(self) -> None:
+        class _IdleClosingSession(_FakeAsyncSession):
+            async def receive(self):
+                await asyncio.sleep(0.03)
+                raise RuntimeError("1008 None. Session closed due to client inactivity.")
+                yield  # pragma: no cover
+
+        first_session = _IdleClosingSession([])
+        second_session = _FakeAsyncSession([])
+        models_connected: list[str] = []
+
+        def _connect(model, config):
+            models_connected.append(model)
+            if len(models_connected) == 1:
+                return _FakeConnectCM(first_session)
+            return _FakeConnectCM(second_session)
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_connect)))
+        session = GeminiLiveSession(
+            config=Config(gemini_api_key="AIzaFake", live_model="gemini-live-1", live_fallback_model="gemini-4-live"),
+            client=fake_client,
+            pcm_player=_FakePCMPlayer(),  # type: ignore[arg-type]
+        )
+        try:
+            self.assertTrue(session.start(connect_timeout_s=3.0))
+            # Aguarda o timeout 1008 de ociosidade colocar em standby (sem reconectar em loop!)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not session.is_standby:
+                time.sleep(0.02)
+            self.assertTrue(session.is_standby)
+            self.assertTrue(session.is_connected)
+            self.assertEqual(models_connected, ["gemini-live-1"])
+
+            # Ao enviar uma pergunta/fala, acorda automaticamente no MESMO gemini-live-1 (nunca cai para gemini-4-live!)
+            self.assertTrue(session.prompt_speech("Puxo ou congelo essa wave?"))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not second_session.realtime_inputs:
+                time.sleep(0.02)
+
+            self.assertEqual(models_connected, ["gemini-live-1", "gemini-live-1"])
+            self.assertEqual(session.active_model, "gemini-live-1")
+            self.assertFalse(session.is_standby)
+            self.assertTrue(any(inp.get("text") == "Puxo ou congelo essa wave?" for inp in second_session.realtime_inputs))
+        finally:
+            session.close()
+
+
 if __name__ == "__main__":
     unittest.main()

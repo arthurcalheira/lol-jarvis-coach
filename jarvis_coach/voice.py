@@ -297,24 +297,75 @@ def decode_wav_to_pcm16(wav_bytes: bytes) -> tuple[bytes, int, int] | None:
 
 
 def _extract_interaction_audio_b64(data: dict[str, Any]) -> tuple[str | None, str]:
-    """Localiza o áudio base64 e o mime_type na resposta JSON da Interactions API."""
+    """Localiza o áudio base64 e o mime_type na resposta JSON da Interactions API.
+
+    Na REST API bruta (`POST /v1beta/interactions`), o áudio vem em:
+    `steps[]` (type == "model_output") -> `content[]` (type == "audio") -> `.data`.
+    Também aceita `output_audio` (SDK), `outputs[]` e busca recursiva de segurança.
+    """
     out_audio = data.get("output_audio")
     if isinstance(out_audio, dict) and out_audio.get("data"):
         return str(out_audio["data"]), str(out_audio.get("mime_type") or out_audio.get("mimeType") or "audio/wav")
 
+    # Formato REST oficial do Gemini 3.8 TTS: steps[].content[] (pega o último bloco de áudio)
+    found_in_steps: list[tuple[str, str]] = []
+    for step in data.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        step_type = str(step.get("type") or "")
+        if step_type and step_type not in {"model_output", "audio", "output"}:
+            continue
+        smime = str(step.get("mime_type") or step.get("mimeType") or "")
+        if (step_type == "audio" or smime.startswith("audio/")) and step.get("data"):
+            found_in_steps.append((str(step["data"]), smime or "audio/wav"))
+        for sub in step.get("content") or []:
+            if not isinstance(sub, dict):
+                continue
+            cmime = str(sub.get("mime_type") or sub.get("mimeType") or "")
+            if (sub.get("type") == "audio" or cmime.startswith("audio/")) and sub.get("data"):
+                found_in_steps.append((str(sub["data"]), cmime or "audio/wav"))
+    if found_in_steps:
+        return found_in_steps[-1]
+
+    # Formato alternativo: outputs[]
+    found_in_outputs: list[tuple[str, str]] = []
     for item in data.get("outputs") or []:
         if not isinstance(item, dict):
             continue
         mime = str(item.get("mime_type") or item.get("mimeType") or "")
         if (item.get("type") == "audio" or mime.startswith("audio/")) and item.get("data"):
-            return str(item["data"]), mime or "audio/wav"
+            found_in_outputs.append((str(item["data"]), mime or "audio/wav"))
         for sub in item.get("content") or []:
             if not isinstance(sub, dict):
                 continue
             smime = str(sub.get("mime_type") or sub.get("mimeType") or "")
             if (sub.get("type") == "audio" or smime.startswith("audio/")) and sub.get("data"):
-                return str(sub["data"]), smime or "audio/wav"
-    return None, ""
+                found_in_outputs.append((str(sub["data"]), smime or "audio/wav"))
+    if found_in_outputs:
+        return found_in_outputs[-1]
+
+    # Busca recursiva limitada (protege contra pequenas mudanças de schema futuro)
+    def _walk(node: Any, depth: int = 0) -> tuple[str | None, str]:
+        if depth > 6:
+            return None, ""
+        if isinstance(node, dict):
+            mime = str(node.get("mime_type") or node.get("mimeType") or "")
+            if (node.get("type") == "audio" or mime.startswith("audio/")) and isinstance(node.get("data"), str) and node["data"]:
+                return node["data"], mime or "audio/wav"
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    hit = _walk(val, depth + 1)
+                    if hit[0]:
+                        return hit
+        elif isinstance(node, list):
+            for elem in reversed(node):
+                if isinstance(elem, (dict, list)):
+                    hit = _walk(elem, depth + 1)
+                    if hit[0]:
+                        return hit
+        return None, ""
+
+    return _walk(data)
 
 
 def synthesize_gemini_tts_audio(
@@ -322,7 +373,7 @@ def synthesize_gemini_tts_audio(
     api_key: str,
     model: str = "gemini-3.8-flash-lite-tts",
     voice_name: str = "Orus",
-    timeout_s: float = 10.0,
+    timeout_s: float = 12.0,
 ) -> tuple[tuple[bytes, int, int] | None, str | None, int | None]:
     """Sintetiza fala PT-BR natural via Gemini 3.8 TTS (Interactions API, Free Tier R$ 0).
 
@@ -389,7 +440,8 @@ def synthesize_gemini_tts_audio(
 
     b64_data, mime = _extract_interaction_audio_b64(body if isinstance(body, dict) else {})
     if not b64_data:
-        return None, "Gemini TTS retornou resposta sem áudio.", None
+        keys = list(body.keys()) if isinstance(body, dict) else []
+        return None, f"Gemini TTS retornou resposta sem áudio (chaves: {keys}).", None
 
     try:
         raw_audio = base64.b64decode(b64_data)

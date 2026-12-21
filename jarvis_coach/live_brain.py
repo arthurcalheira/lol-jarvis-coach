@@ -17,6 +17,7 @@ import io
 import threading
 import time
 import wave
+from collections import deque
 from typing import Any, Callable
 
 from .config import Config
@@ -264,15 +265,23 @@ class GeminiLiveSession:
         self._ready_event = threading.Event()
         self._stop_event = threading.Event()
         self._connected = False
+        self._ever_connected = False
+        self._waiting_wakeup = False
+        self._waking = False
         self._fatal_error: str | None = None
 
         self._outbound: asyncio.Queue[tuple[str, Any]] | None = None
+        self._pending_outbound: deque[tuple[str, Any]] = deque()
         self._last_prompt_ts: float = 0.0
         self._ttfa_logged_for_turn: bool = True
 
     @property
     def is_connected(self) -> bool:
-        return self._connected and not self._stop_event.is_set()
+        return (self._connected or self._waiting_wakeup or self._waking) and not self._stop_event.is_set()
+
+    @property
+    def is_standby(self) -> bool:
+        return self._waiting_wakeup and not self._stop_event.is_set()
 
     @property
     def is_speaking(self) -> bool:
@@ -306,6 +315,8 @@ class GeminiLiveSession:
     def close(self) -> None:
         self._stop_event.set()
         self._connected = False
+        self._waiting_wakeup = False
+        self._waking = False
         self._enqueue("shutdown", None)
         if self._thread is not None:
             self._thread.join(timeout=2.5)
@@ -314,6 +325,12 @@ class GeminiLiveSession:
     def interrupt(self) -> None:
         """Barge-in imediato: corta o som do fone em <10 ms."""
         self.pcm_player.clear()
+
+    def wake_up(self) -> bool:
+        """Acorda a sessão em standby imediatamente (ex.: ao apertar MOUSE4 ou iniciar a partida)."""
+        if not self._waiting_wakeup or self._stop_event.is_set():
+            return False
+        return self._enqueue("wake", None)
 
     def _enqueue(self, kind: str, payload: Any) -> bool:
         loop = self._loop
@@ -400,6 +417,8 @@ class GeminiLiveSession:
             self._fatal_error = str(exc)
         finally:
             self._connected = False
+            self._waiting_wakeup = False
+            self._waking = False
             self._ready_event.set()
             try:
                 self._loop.close()
@@ -414,8 +433,32 @@ class GeminiLiveSession:
                 chain.append(c)
         return chain or ["gemini-live-1"]
 
+    async def _wait_in_standby(self) -> bool:
+        """Aguarda em standby econômico após timeout de 120s de ociosidade até chegar fala ou partida."""
+        assert self._outbound is not None
+        self._waiting_wakeup = True
+        self._waking = False
+        self._emit_status(
+            "Sessão Live em standby (economia de cota) — reconecta automaticamente ao falar ou entrar na partida."
+        )
+        while not self._stop_event.is_set():
+            try:
+                kind, payload = await asyncio.wait_for(self._outbound.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            if kind == "shutdown":
+                self._waiting_wakeup = False
+                return False
+            self._waiting_wakeup = False
+            self._waking = True
+            if kind != "wake":
+                self._pending_outbound.append((kind, payload))
+            return True
+        self._waiting_wakeup = False
+        return False
+
     async def _session_supervisor(self) -> None:
-        """Mantém a conexão Live ativa por toda a partida (reconexão em go_away/1011 + fallback progressivo)."""
+        """Mantém a conexão Live ativa por toda a partida (standby em 120s idle + reconexão em go_away/1011)."""
         self._outbound = asyncio.Queue()
         client = self._get_client()
         models_to_try = self._build_model_chain()
@@ -441,6 +484,9 @@ class GeminiLiveSession:
             try:
                 async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
                     self._connected = True
+                    self._ever_connected = True
+                    self._waiting_wakeup = False
+                    self._waking = False
                     consecutive_failures = 0
                     self._ready_event.set()
                     extras: list[str] = []
@@ -471,9 +517,37 @@ class GeminiLiveSession:
                 self._connected = False
                 err_txt = str(exc)
                 err_low = err_txt.lower()
+
+                # 1) Timeout oficial de 120s de ociosidade (1008 "Session closed due to client inactivity"):
+                # NÃO é erro de modelo! Entra em standby econômico no MESMO modelo (gemini-live-1)
+                # e reconecta em ~250 ms assim que o jogador apertar PTT ou iniciar a partida.
+                is_inactivity = (
+                    "inactivity" in err_low
+                    or "session_idle_timeout" in err_low
+                    or ("idle" in err_low and "timeout" in err_low)
+                )
+                if is_inactivity and self._ever_connected:
+                    consecutive_failures = 0
+                    should_continue = await self._wait_in_standby()
+                    if not should_continue:
+                        return
+                    continue
+
                 consecutive_failures += 1
 
-                # Se 1007 / invalid argument por conta de vocab/search/tools, degrada suavemente antes de trocar modelo
+                # 2) Handle de retomada expirado/inválido após reconexão -> limpa handle e reconecta no mesmo modelo
+                if self._resumption_handle is not None and (
+                    "1008" in err_txt
+                    or "409" in err_txt
+                    or "already_exists" in err_low
+                    or "resum" in err_low
+                    or "not found" in err_low
+                ):
+                    self._resumption_handle = None
+                    self._emit_status("Renovando sessão Live com contexto limpo...")
+                    continue
+
+                # 3) Se 1007 / invalid argument por conta de vocab/search/tools, degrada suavemente antes de trocar modelo
                 if "1007" in err_txt or "invalid" in err_low:
                     if allow_custom_vocab:
                         allow_custom_vocab = False
@@ -491,10 +565,16 @@ class GeminiLiveSession:
                         self._emit_status("Ajustando sessão Live (modo direto sem function calling)...")
                         continue
 
-                # Erro de modelo não encontrado/não suportado -> tenta próximo modelo da cadeia
-                if (
-                    "1008" in err_txt or "not found" in err_low or "1007" in err_txt or "unsupported" in err_low
-                ) and model_idx + 1 < len(models_to_try):
+                # 4) Erro de modelo não encontrado/não suportado/sem cota ANTES de conectar pela 1ª vez:
+                # só troca de modelo se o atual nunca chegou a conectar (nunca rebaixa um gemini-live-1 saudável!)
+                is_model_unavailable = (
+                    "not found" in err_low
+                    or "unsupported" in err_low
+                    or "1007" in err_txt
+                    or ("1008" in err_txt and not is_inactivity)
+                    or ("quota" in err_low or "billing" in err_low)
+                )
+                if not self._ever_connected and is_model_unavailable and model_idx + 1 < len(models_to_try):
                     model_idx += 1
                     self._resumption_handle = None
                     self._emit_status(
@@ -502,8 +582,10 @@ class GeminiLiveSession:
                     )
                     continue
 
-                # Falha inicial sem conseguir conectar -> sinaliza fallback automático para modo Helium
-                if not self._ready_event.is_set() or consecutive_failures >= 3:
+                # 5) Falha inicial sem conseguir conectar ou falhas repetidas -> fallback automático para modo Helium
+                if not self._ready_event.is_set() or consecutive_failures >= 4:
+                    self._waiting_wakeup = False
+                    self._waking = False
                     self._fatal_error = err_txt
                     self._emit_status(f"Gemini Live indisponível ({err_txt[:100]}).")
                     self._ready_event.set()
@@ -516,7 +598,7 @@ class GeminiLiveSession:
             if self._stop_event.is_set():
                 break
 
-            # Reconexão suave com resumption handle (ex: após go_away de 10 minutos)
+            # Reconexão suave com resumption handle (ex: após go_away de ~57 min)
             self._connected = False
             await asyncio.sleep(0.3)
 
@@ -541,13 +623,18 @@ class GeminiLiveSession:
 
         assert self._outbound is not None
         while not self._stop_event.is_set() and not reconnect_flag.is_set():
-            try:
-                kind, payload = await asyncio.wait_for(self._outbound.get(), timeout=0.25)
-            except asyncio.TimeoutError:
-                continue
+            if self._pending_outbound:
+                kind, payload = self._pending_outbound.popleft()
+            else:
+                try:
+                    kind, payload = await asyncio.wait_for(self._outbound.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    continue
 
             if kind == "shutdown":
                 return
+            elif kind == "wake":
+                continue
             elif kind == "audio_chunk":
                 await session.send_realtime_input(
                     audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")

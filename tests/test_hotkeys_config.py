@@ -82,10 +82,25 @@ class TestHotkeysVoiceAndConfig(unittest.TestCase):
         # Última amostra zerada pelo fade-out de 15 ms (sem click!)
         self.assertEqual(tail_samples[-1], 0)
 
-        # Testa chamada HTTP da Interactions API mockada
+        # Testa chamada HTTP da Interactions API mockada no formato REST real (steps[].content[])
         wav_payload = encode_pcm16_to_wav(speech.tobytes(), sample_rate=24000, channels=1)
         fake_resp_body = json.dumps(
-            {"output_audio": {"mime_type": "audio/wav", "data": base64.b64encode(wav_payload).decode("ascii")}}
+            {
+                "id": "int_123",
+                "steps": [
+                    {"type": "user_input", "content": [{"type": "text", "text": "Irelia, faz slow push com 900 de ouro."}]},
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {
+                                "type": "audio",
+                                "mime_type": "audio/wav",
+                                "data": base64.b64encode(wav_payload).decode("ascii"),
+                            }
+                        ],
+                    },
+                ],
+            }
         ).encode("utf-8")
 
         captured_req: dict[str, object] = {}
