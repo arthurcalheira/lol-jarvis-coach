@@ -10,8 +10,8 @@ import json
 import ssl
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable
 
 POSITION_ALIASES = {
     "MIDDLE": "MID",
@@ -36,12 +36,40 @@ ROLE_TO_API_POS = {
 # mesmo em partidas customizadas/bots onde o campo `position` vem vazio.
 SMITE_HINTS = ("smite", "golpear")
 
+COMPLETED_ITEM_MIN_GOLD = 2200
+LANE_PHASE_END_S = 840.0  # 14:00 (ou antes, quando cai a primeira torre do Mid)
+LATE_GAME_START_S = 1560.0  # 26:00
+
+# item_id -> (custo total em ouro, é bota?). Preenchido pelo catálogo do Data Dragon.
+ItemLookup = Callable[[int], "tuple[int, bool] | None"]
+
 
 def format_clock(seconds: float) -> str:
     """Formata tempo de jogo em MM:SS."""
     total = max(0, int(seconds))
     mins, secs = divmod(total, 60)
     return f"{mins:02d}:{secs:02d}"
+
+
+def parse_structure_name(raw: str) -> tuple[str, str]:
+    """Extrai (time dono, rota) do nome de uma torre/inibidor destruído; "" quando não reconhece.
+
+    Aceita os dois formatos que a Riot já usou: `Turret_T2_R_03_A` / `Barracks_T2_R1` (L/C/R =
+    top/mid/bot) e `Turret_TChaos_L0_P3_123` (L0/L1/L2 = bot/mid/top). O time é o dono da
+    estrutura que CAIU, não quem a derrubou.
+    """
+    parts = (raw or "").upper().split("_")
+    if len(parts) < 3:
+        return "", ""
+    team = {"T1": "ORDER", "TORDER": "ORDER", "T2": "CHAOS", "TCHAOS": "CHAOS"}.get(parts[1], "")
+    lane_token = parts[2]
+    lane = {"L0": "BOT", "L1": "MID", "L2": "TOP"}.get(lane_token, "") if parts[0] == "TURRET" else ""
+    if not lane:
+        lane = {"L": "TOP", "C": "MID", "R": "BOT"}.get(lane_token[:1], "")
+    # Torres coladas nos inibidores laterais usam o token do Mid no formato antigo (C_06 / C_07).
+    if lane_token == "C" and len(parts) > 3 and parts[3] in {"06", "07"}:
+        lane = "TOP" if parts[3] == "06" else "BOT"
+    return team, lane
 
 
 def _norm_id(value: str | None) -> str:
@@ -56,9 +84,10 @@ def _base_name(value: str | None) -> str:
 class ItemInfo:
     item_id: int
     name: str
-    price: int
+    price: int  # custo total em ouro (corrigido pelo Data Dragon quando disponível)
     count: int
     slot: int
+    is_boots: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,8 +116,16 @@ class PlayerInfo:
 
     @property
     def completed_items(self) -> tuple[ItemInfo, ...]:
-        """Itens grandes fechados (preço >= 2200, fora trinket)."""
-        return tuple(it for it in self.items if it.slot != 6 and it.price >= 2200)
+        """Itens grandes fechados (fora trinket e botas)."""
+        return tuple(
+            it for it in self.items if it.slot != 6 and not it.is_boots and it.price >= COMPLETED_ITEM_MIN_GOLD
+        )
+
+    @property
+    def is_full_build(self) -> bool:
+        """Seis espaços ocupados só com itens grandes ou botas: ouro no bolso não pede mais recall."""
+        slots = [it for it in self.items if it.slot != 6]
+        return len(slots) >= 6 and all(it.is_boots or it.price >= COMPLETED_ITEM_MIN_GOLD for it in slots)
 
     @property
     def has_smite(self) -> bool:
@@ -171,11 +208,53 @@ class GameSnapshot:
 
     @property
     def phase(self) -> str:
-        if self.game_time_s < 870:  # até 14:30 (fim das placas / fase de rotas)
-            return "early_lane"
-        if self.game_time_s < 1560:  # até 26:00
+        """Fase real do jogo: a de rotas acaba às 14:00 ou quando cai uma torre do Mid."""
+        if self.game_time_s >= LATE_GAME_START_S:
+            return "late_game"
+        if self.game_time_s >= LANE_PHASE_END_S or self.turrets_down(lane="MID"):
             return "mid_game"
-        return "late_game"
+        return "early_lane"
+
+    def turrets_down(self, lane: str = "", team: str = "") -> int:
+        """Quantas torres já caíram, filtrando por rota ("MID") e/ou time dono ("ORDER"/"CHAOS")."""
+        count = 0
+        for ev in self.events:
+            if ev.name != "TurretKilled":
+                continue
+            owner, ev_lane = parse_structure_name(str(ev.extra.get("TurretKilled", "")))
+            if (not lane or ev_lane == lane) and (not team or owner == team):
+                count += 1
+        return count
+
+    @property
+    def enemy_team(self) -> str:
+        return "CHAOS" if self.me.team == "ORDER" else "ORDER"
+
+    @property
+    def allies_alive(self) -> int:
+        return sum(1 for p in self.allies if not p.is_dead)
+
+    @property
+    def enemies_alive(self) -> int:
+        return sum(1 for p in self.enemies if not p.is_dead)
+
+    def player_by_name(self, name: str) -> PlayerInfo | None:
+        """Acha o jogador citado em um evento (com ou sem #TAG)."""
+        base = _base_name(name)
+        if not base:
+            return None
+        for p in (*self.allies, *self.enemies):
+            if base in {_base_name(p.riot_id), _base_name(p.game_name)}:
+                return p
+        return None
+
+    def event_is_ally(self, ev: GameEvent) -> bool | None:
+        """True se o evento foi do seu time, False se dos inimigos, None se não dá para saber."""
+        for name in (ev.killer, *ev.assisters):
+            player = self.player_by_name(name)
+            if player is not None:
+                return player.team == self.me.team
+        return None
 
     def to_compact_context(self, objectives_summary: str = "") -> str:
         """Gera um resumo enxuto (~250-350 tokens) para enviar ao Gemini Live / Helium."""
@@ -226,13 +305,14 @@ class GameSnapshot:
         )
 
         enemy_brief = [
-            f"{e.champion}({e.position or '?'} nv{e.level} {e.kda_str} {'MORTO' if e.is_dead else 'vivo'})"
+            f"{e.champion}({e.position or '?'} nv{e.level} {e.kda_str} {_life_str(e)})"
             for e in self.enemies
         ]
         ally_brief = [
-            f"{a.champion}({a.position or '?'} nv{a.level} {a.kda_str} {'MORTO' if a.is_dead else 'vivo'})"
+            f"{a.champion}({a.position or '?'} nv{a.level} {a.kda_str} {_life_str(a)})"
             for a in self.allies
         ]
+        lines.append(f"VIVOS AGORA: {self.allies_alive} aliados x {self.enemies_alive} inimigos")
         lines.append("Time aliado: " + ", ".join(ally_brief))
         lines.append("Time inimigo: " + ", ".join(enemy_brief))
 
@@ -242,10 +322,41 @@ class GameSnapshot:
         # Eventos recentes dos últimos 75 segundos
         recent = [ev for ev in self.events if self.game_time_s - ev.time_s <= 75 and ev.name not in {"GameStart", "MinionsSpawning"}]
         if recent:
-            ev_strs = [f"{format_clock(ev.time_s)} {ev.name}" for ev in recent[-5:]]
-            lines.append("Eventos recentes: " + " | ".join(ev_strs))
+            ev_strs = [self._describe_event(ev) for ev in recent[-6:]]
+            lines.append("Eventos recentes: " + " | ".join(s for s in ev_strs if s))
 
         return "\n".join(lines)
+
+
+    def _describe_event(self, ev: GameEvent) -> str:
+        """Evento com autor e lado: 'BaronKill' sozinho não diz ao modelo se é bom ou ruim."""
+        when = format_clock(ev.time_s)
+        is_ally = self.event_is_ally(ev)
+        owner = "" if is_ally is None else (" do SEU time" if is_ally else " do INIMIGO")
+        if ev.name == "ChampionKill":
+            killer, victim = self.player_by_name(ev.killer), self.player_by_name(ev.victim)
+            if victim is None:
+                return ""
+            side = "aliado" if victim.team == self.me.team else "inimigo"
+            who = "VOCÊ" if victim.is_me else f"{victim.champion} ({side})"
+            return f"{when} {who} morreu para {killer.champion if killer else 'torre/minions/monstro'}"
+        if ev.name in {"TurretKilled", "InhibKilled"}:
+            team, lane = parse_structure_name(str(ev.extra.get(ev.name, "")))
+            what = "torre" if ev.name == "TurretKilled" else "inibidor"
+            side = "" if not team else (" SEU" if team == self.me.team else " INIMIGO")
+            return f"{when} caiu {what} {lane}{side}".rstrip()
+        if ev.name == "Ace":
+            acing = str(ev.extra.get("AcingTeam", "")).upper()
+            return f"{when} ACE {'do SEU time' if acing == self.me.team else 'do INIMIGO'}"
+        labels = {"DragonKill": "Dragão", "BaronKill": "BARÃO", "HeraldKill": "Arauto", "HordeKill": "Larva do Vazio"}
+        if ev.name in labels:
+            elder = " ANCIÃO" if str(ev.extra.get("DragonType", "")).lower() == "elder" else ""
+            return f"{when} {labels[ev.name]}{elder}{owner}"
+        return ""
+
+
+def _life_str(player: PlayerInfo) -> str:
+    return f"MORTO {int(player.respawn_timer)}s" if player.is_dead else "vivo"
 
 
 def _match_active_player(active: dict[str, Any], players_raw: list[dict[str, Any]]) -> int:
@@ -281,16 +392,26 @@ def _match_active_player(active: dict[str, Any], players_raw: list[dict[str, Any
     return 0
 
 
-def _parse_player(raw: dict[str, Any], is_me: bool) -> PlayerInfo:
+def _parse_player(raw: dict[str, Any], is_me: bool, item_lookup: ItemLookup | None = None) -> PlayerInfo:
     items_list: list[ItemInfo] = []
     for it in raw.get("items") or []:
+        item_id = int(it.get("itemID", 0) or 0)
+        # O `price` da Live API é o custo de COMBINAR a receita (BORK = 725g, não 3200g), então
+        # o custo total vem do catálogo oficial sempre que ele já estiver carregado.
+        price = int(it.get("price", 0) or 0)
+        is_boots = False
+        known = item_lookup(item_id) if item_lookup is not None else None
+        if known is not None:
+            price = max(price, known[0])
+            is_boots = known[1]
         items_list.append(
             ItemInfo(
-                item_id=int(it.get("itemID", 0) or 0),
+                item_id=item_id,
                 name=str(it.get("displayName", "") or ""),
-                price=int(it.get("price", 0) or 0),
+                price=price,
                 count=int(it.get("count", 1) or 1),
                 slot=int(it.get("slot", 0) or 0),
+                is_boots=is_boots,
             )
         )
 
@@ -346,7 +467,11 @@ def _find_lane_opponent(me: PlayerInfo, enemies: list[PlayerInfo], preferred_rol
     return non_junglers[0] if non_junglers else (enemies[0] if enemies else None)
 
 
-def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> GameSnapshot | None:
+def parse_allgamedata(
+    payload: dict[str, Any],
+    preferred_role: str = "MID",
+    item_lookup: ItemLookup | None = None,
+) -> GameSnapshot | None:
     """Converte o JSON bruto de /liveclientdata/allgamedata em GameSnapshot."""
     active = payload.get("activePlayer") or {}
     players_raw = payload.get("allPlayers") or []
@@ -357,30 +482,12 @@ def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> G
         return None
 
     me_idx = _match_active_player(active, players_raw)
-    players = [_parse_player(p, is_me=(i == me_idx)) for i, p in enumerate(players_raw)]
+    players = [_parse_player(p, is_me=(i == me_idx), item_lookup=item_lookup) for i, p in enumerate(players_raw)]
     me = players[me_idx]
 
     # Se a API não informar posição (ex: partida personalizada/bots), usa a rota configurada
     if not me.position and preferred_role:
-        me = PlayerInfo(
-            champion=me.champion,
-            team=me.team,
-            position=preferred_role,
-            riot_id=me.riot_id,
-            game_name=me.game_name,
-            level=me.level,
-            is_dead=me.is_dead,
-            respawn_timer=me.respawn_timer,
-            kills=me.kills,
-            deaths=me.deaths,
-            assists=me.assists,
-            cs=me.cs,
-            ward_score=me.ward_score,
-            items=me.items,
-            spells=me.spells,
-            is_me=True,
-            raw_champion_name=me.raw_champion_name,
-        )
+        me = replace(me, position=preferred_role)
         players[me_idx] = me
 
     allies = [p for p in players if p.team == me.team]
@@ -448,9 +555,15 @@ def parse_allgamedata(payload: dict[str, Any], preferred_role: str = "MID") -> G
 class LiveClientAPI:
     """Consulta a Live Client Data API local do LoL sem overhead nem avisos SSL."""
 
-    def __init__(self, url: str = "https://127.0.0.1:2999/liveclientdata/allgamedata", timeout_s: float = 1.0):
+    def __init__(
+        self,
+        url: str = "https://127.0.0.1:2999/liveclientdata/allgamedata",
+        timeout_s: float = 1.0,
+        item_lookup: ItemLookup | None = None,
+    ):
         self.url = url
         self.timeout_s = timeout_s
+        self.item_lookup = item_lookup
         # A Riot usa certificado autoassinado no servidor local (127.0.0.1:2999).
         self._ssl_ctx = ssl._create_unverified_context()
 
@@ -469,4 +582,4 @@ class LiveClientAPI:
         raw = self.fetch_raw()
         if not raw:
             return None
-        return parse_allgamedata(raw, preferred_role=preferred_role)
+        return parse_allgamedata(raw, preferred_role=preferred_role, item_lookup=self.item_lookup)

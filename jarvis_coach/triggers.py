@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .config import Config
-from .live_api import GameSnapshot, format_clock
+from .live_api import GameEvent, GameSnapshot, format_clock, parse_structure_name
 from .mid_knowledge import analyze_wave_clock, get_champ_profile, has_spell
 
 DRAGON_FIRST_SPAWN_S = 300.0
@@ -44,7 +44,7 @@ class ObjectiveWindow:
 
 @dataclass(frozen=True)
 class CoachTrigger:
-    kind: str  # MATCH_START, FIRST_GANK_WINDOW, ENEMY_LEVEL6_DANGER, OBJECTIVE_SOON, ENEMY_ITEM_SPIKE, CANNON_RECALL_WINDOW, HIGH_GOLD_RECALL, LOW_HP_DANGER, BOT_TURRET_SIDE_SWAP, DEATH_REVIEW, WAVE_CHECK
+    kind: str  # ex.: MATCH_START, AFTER_FIGHT, OBJECTIVE_SOON, WAVE_CHECK, MACRO_CHECK
     reason: str
     needs_vision: bool
     priority: str = "normal"  # "alta" ou "normal"
@@ -67,15 +67,13 @@ class ObjectiveTracker:
         self.next_baron_time_s: float = BARON_FIRST_SPAWN_S
 
     def update(self, snap: GameSnapshot) -> None:
-        ally_names = {p.game_name.lower() for p in snap.allies} | {p.riot_id.lower() for p in snap.allies}
         for ev in snap.events:
             if ev.event_id in self._processed_ids:
                 continue
             self._processed_ids.add(ev.event_id)
 
             if ev.name == "DragonKill":
-                killer_l = ev.killer.lower()
-                is_ally = killer_l in ally_names or killer_l.split("#", 1)[0] in ally_names
+                is_ally = snap.event_is_ally(ev)
                 dragon_type = str(ev.extra.get("DragonType", "")).lower()
                 if dragon_type == "elder" or self.soul_claimed:
                     self.soul_claimed = True
@@ -83,7 +81,7 @@ class ObjectiveTracker:
                 else:
                     if is_ally:
                         self.ally_dragons += 1
-                    else:
+                    elif is_ally is False:
                         self.enemy_dragons += 1
                     if self.ally_dragons >= 4 or self.enemy_dragons >= 4:
                         self.soul_claimed = True
@@ -147,7 +145,7 @@ class ObjectiveTracker:
         return windows
 
     def summary_text(self, now_s: float) -> str:
-        parts: list[str] = [f"Dragões {self.ally_dragons}x{self.enemy_dragons}"]
+        parts: list[str] = [f"Dragões: SEU time {self.ally_dragons} x {self.enemy_dragons} INIMIGO{self.soul_note()}"]
         for w in self.active_windows(now_s):
             if w.alive:
                 parts.append(f"{w.label} VIVO")
@@ -155,29 +153,113 @@ class ObjectiveTracker:
                 remaining = int(w.seconds_until(now_s))
                 if remaining <= 180:
                     parts.append(f"{w.label} em {remaining}s ({format_clock(w.spawn_time_s)})")
+                else:
+                    parts.append(f"{w.label} só às {format_clock(w.spawn_time_s)}")
         return " | ".join(parts)
+
+    def soul_note(self) -> str:
+        if self.ally_dragons >= 4:
+            return " (SEU time tem a ALMA)"
+        if self.enemy_dragons >= 4:
+            return " (INIMIGO tem a ALMA)"
+        notes = []
+        if self.ally_dragons == 3:
+            notes.append("SEU time em ponto de alma")
+        if self.enemy_dragons == 3:
+            notes.append("INIMIGO em ponto de alma")
+        return f" ({', '.join(notes)})" if notes else ""
+
+    def big_objectives_up(self, now_s: float) -> list[str]:
+        """Barão/Ancião vivos agora (os que decidem partida)."""
+        return [w.label for w in self.active_windows(now_s) if w.alive and w.label in {"Barão Nashor", "Dragão Ancião"}]
+
+
+class CombatMonitor:
+    """Percebe quando o jogador está lutando, para o Jarvis calar a boca na hora certa.
+
+    A Live API não informa combate, então ele é inferido por perda brusca de vida entre leituras e
+    por abates recentes. Na fase de rotas só conta luta do próprio jogador (briga no bot não cala o
+    Mid); depois dela, dois abates seguidos em qualquer lugar já indicam teamfight.
+    """
+
+    HP_DROP_FRACTION = 0.12
+    CALM_AFTER_DAMAGE_S = 6.0
+    CALM_AFTER_KILL_S = 7.0
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev_hp: float | None = None
+        self._prev_t = -1.0
+        self._busy_until_s = -1.0
+
+    def observe(self, snap: GameSnapshot) -> None:
+        now_s = snap.game_time_s
+        if snap.me.is_dead or snap.my_max_hp <= 0:
+            self._prev_hp = None
+        else:
+            if self._prev_hp is not None and 0.0 < now_s - self._prev_t <= 6.0:
+                if (self._prev_hp - snap.my_hp) / snap.my_max_hp >= self.HP_DROP_FRACTION:
+                    self._busy_until_s = max(self._busy_until_s, now_s + self.CALM_AFTER_DAMAGE_S)
+            self._prev_hp = snap.my_hp
+        self._prev_t = now_s
+
+        recent = [ev for ev in snap.events if ev.name == "ChampionKill" and 0.0 <= now_s - ev.time_s <= 12.0]
+        if not recent:
+            return
+        is_teamfight = snap.phase != "early_lane" and len(recent) >= 2
+        relevant = recent if is_teamfight else [ev for ev in recent if _involves_me(snap, ev)]
+        if relevant:
+            last = max(ev.time_s for ev in relevant)
+            self._busy_until_s = max(self._busy_until_s, last + self.CALM_AFTER_KILL_S)
+
+    def in_combat(self, now_s: float) -> bool:
+        return now_s < self._busy_until_s
+
+
+def _involves_me(snap: GameSnapshot, ev: GameEvent) -> bool:
+    for name in (ev.killer, ev.victim, *ev.assisters):
+        player = snap.player_by_name(name)
+        if player is not None and player.is_me:
+            return True
+    return False
 
 
 class TriggerEngine:
-    """Decide o momento certo de acionar o Jarvis proativamente sem gerar spam."""
+    """Decide o momento certo de acionar o Jarvis proativamente sem gerar spam.
+
+    `evaluate` sempre atualiza o estado (objetivos, combate, itens), mas só CONSOME um aviso quando
+    `can_speak=True`. Assim um alerta único (ex.: Barão em 60s) não se perde porque o Jarvis estava
+    ocupado ou silenciado naquele instante.
+    """
+
+    ITEM_SPIKE_TTL_S = 45.0
+    DEATH_REVIEW_TTL_S = 8.0
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self.objectives = ObjectiveTracker()
+        self.combat = CombatMonitor()
         self.reset()
 
     def reset(self) -> None:
         self.objectives.reset()
+        self.combat.reset()
         self._last_game_time_s: float = -1.0
         self._match_start_sent: bool = False
         self._first_gank_warned: bool = False
         self._enemy_lvl6_warned: bool = False
         self._side_swap_warned: bool = False
         self._was_dead: bool = False
+        self._died_at_s: float = -999.0
         self._prev_gold: float = -1.0
         self._fountain_guard_until_s: float = -1.0
-        self._seen_enemy_completed_items: set[tuple[str, int]] = set()
+        self._seen_enemy_items: set[tuple[str, int]] | None = None
+        self._pending_spike: tuple[str, str, float] | None = None
         self._warned_objectives: set[str] = set()
+        self._handled_events: set[int] = set()
+        self._handled_fight_end_s: float = -999.0
 
         self._last_spoken_game_s: float = -999.0
         self._last_wave_check_s: float = 0.0
@@ -190,7 +272,7 @@ class TriggerEngine:
         """Registra que o Jarvis efetivamente falou (controla o intervalo anti-spam)."""
         self._last_spoken_game_s = game_time_s
 
-    def _can_speak(self, now_s: float, urgent: bool = False) -> bool:
+    def can_speak(self, now_s: float, urgent: bool = False) -> bool:
         min_gap = self.config.min_proactive_gap_s
         if urgent:
             min_gap = max(10, min_gap // 2)
@@ -200,34 +282,17 @@ class TriggerEngine:
     def is_leaving_fountain(self) -> bool:
         return self._last_game_time_s > 0 and self._last_game_time_s < self._fountain_guard_until_s
 
-    def evaluate(self, snap: GameSnapshot) -> CoachTrigger | None:
-        """Avalia o estado atual da partida e retorna um gatilho (ou None)."""
+    def evaluate(self, snap: GameSnapshot, can_speak: bool = True) -> CoachTrigger | None:
+        """Atualiza o estado e devolve no máximo um gatilho (a ordem das checagens é a prioridade)."""
         now_s = snap.game_time_s
-
-        # Detecta início de nova partida se o relógio voltou
-        if self._last_game_time_s > 0 and now_s < self._last_game_time_s - 5.0:
-            self.reset()
-        self._last_game_time_s = now_s
-
-        self.objectives.update(snap)
-
-        # Detecta compra recente na base (ouro caiu >= 250g com vida quase cheia) ou respawn recente:
-        # pausa WAVE_CHECK por 16s para não gastar análise olhando a fonte!
-        if (
-            self._prev_gold >= 0
-            and not snap.me.is_dead
-            and (self._prev_gold - snap.my_gold) >= 250.0
-            and snap.hp_pct >= 0.90
-        ):
-            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
-        self._prev_gold = snap.my_gold
+        self._observe(snap)
+        if not can_speak or self.combat.in_combat(now_s):
+            return None
 
         is_sr = snap.game_mode.upper() in {"CLASSIC", "SWIFTPLAY", "PRACTICETOOL", "TUTORIAL_MODULE_1"}
 
-        # 1. Plano de jogo inicial (Matchup Mid + junglers) entre 0:15 e 1:15
         if not self._match_start_sent and 15.0 <= now_s <= 75.0:
             self._match_start_sent = True
-            self._record_enemy_items(snap)
             return CoachTrigger(
                 kind="MATCH_START",
                 reason=(
@@ -238,38 +303,239 @@ class TriggerEngine:
                 priority="alta",
             )
 
-        # 2. Revisão na tela de morte (melhor momento para falar sem atrapalhar!)
-        just_died = snap.me.is_dead and not self._was_dead
-        just_respawned = (not snap.me.is_dead) and self._was_dead
-        self._was_dead = snap.me.is_dead
+        if is_sr:
+            trigger = self._after_fight(snap) or self._big_buff_taken(snap)
+            if trigger is not None:
+                return trigger
 
-        if just_respawned:
-            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
+        trigger = self._death_review(snap)
+        if trigger is not None:
+            return trigger
 
-        if just_died and snap.me.respawn_timer >= 8.0 and (now_s - self._last_death_review_s) >= 75.0:
-            self._last_death_review_s = now_s
-            return CoachTrigger(
-                kind="DEATH_REVIEW",
-                reason=(
-                    "O jogador acabou de morrer e está na tela de respawn. Dê 1 orientação construtiva "
-                    "e calma: ajuste de item contra quem está forte ou foco imediato ao voltar para a lane."
-                ),
-                needs_vision=False,
-                priority="normal",
-            )
-
-        # Se estiver morto, não dispara gatilhos de wave/ouro/vida
-        if snap.me.is_dead:
+        if not is_sr:
             return None
 
-        # 3. Janela do 1º gank da Season 2026 (02:20-02:55, quando a selva nasce ~30s mais cedo!)
+        # Morto também recebe aviso de objetivo: é na tela cinza que dá para se planejar.
+        trigger = self._objective_soon(snap)
+        if trigger is not None or snap.me.is_dead:
+            return trigger
+
+        if snap.phase == "early_lane":
+            trigger = self._lane_warnings(snap)
+            if trigger is not None:
+                return trigger
+
+        return (
+            self._side_swap(snap)
+            or self._enemy_item_spike(snap)
+            or self._gold_to_spend(snap)
+            or self._low_hp(snap)
+            or self._periodic_check(snap)
+        )
+
+    # ------------------------------------------------------------------
+    # Estado (roda em toda leitura, fale ou não)
+    # ------------------------------------------------------------------
+    def _observe(self, snap: GameSnapshot) -> None:
+        now_s = snap.game_time_s
+        # Detecta início de nova partida se o relógio voltou
+        if self._last_game_time_s > 0 and now_s < self._last_game_time_s - 5.0:
+            self.reset()
+        self._last_game_time_s = now_s
+
+        self.objectives.update(snap)
+        self.combat.observe(snap)
+
+        # Compra recente na base (ouro caiu >= 250g com vida quase cheia) ou respawn recente:
+        # segura avisos por 16s para não gastar análise olhando a fonte!
         if (
-            is_sr
-            and not self._first_gank_warned
+            self._prev_gold >= 0
+            and not snap.me.is_dead
+            and (self._prev_gold - snap.my_gold) >= 250.0
+            and snap.hp_pct >= 0.90
+        ):
+            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
+        self._prev_gold = snap.my_gold
+
+        if snap.me.is_dead and not self._was_dead:
+            self._died_at_s = now_s
+        elif self._was_dead and not snap.me.is_dead:
+            self._fountain_guard_until_s = max(self._fountain_guard_until_s, now_s + 16.0)
+        self._was_dead = snap.me.is_dead
+
+        self._observe_enemy_items(snap)
+
+    def _observe_enemy_items(self, snap: GameSnapshot) -> None:
+        # Guarda TODOS os itens (não só os grandes): o preço certo pode chegar depois, quando o
+        # catálogo do Data Dragon carrega, e item antigo não pode virar "acabou de fechar".
+        current = {(e.champion, it.item_id) for e in snap.enemies for it in e.items}
+        if self._seen_enemy_items is None:
+            self._seen_enemy_items = current
+            return
+        watched = {p.champion for p in (snap.lane_opponent, snap.enemy_jungler) if p is not None}
+        if snap.phase != "early_lane" and snap.enemies:
+            watched.add(max(snap.enemies, key=lambda e: (e.item_gold_total, e.kills)).champion)
+        for enemy in snap.enemies:
+            for item in enemy.completed_items:
+                if (enemy.champion, item.item_id) not in self._seen_enemy_items and enemy.champion in watched:
+                    self._pending_spike = (enemy.champion, item.name, snap.game_time_s)
+        self._seen_enemy_items |= current
+
+    # ------------------------------------------------------------------
+    # Calls de mid/late game (o que decide partida)
+    # ------------------------------------------------------------------
+    def _after_fight(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """A melhor hora de falar: luta acabou, e quem sobrou decide o próximo objetivo."""
+        if snap.phase == "early_lane":
+            return None
+        now_s = snap.game_time_s
+        kills = sorted(ev.time_s for ev in snap.events if ev.name == "ChampionKill")
+        if not kills or not (0.0 <= now_s - kills[-1] <= 22.0) or kills[-1] <= self._handled_fight_end_s:
+            return None
+        fight = [kills[-1]]
+        for t in reversed(kills[:-1]):
+            if fight[-1] - t > 15.0:
+                break
+            fight.append(t)
+        diff = snap.allies_alive - snap.enemies_alive
+        if len(fight) < 2 or (len(fight) < 3 and abs(diff) < 2):
+            return None
+        self._handled_fight_end_s = kills[-1]
+
+        respawns = sorted(int(e.respawn_timer) for e in snap.enemies if e.is_dead)
+        facts = [f"{snap.allies_alive} aliados vivos x {snap.enemies_alive} inimigos vivos"]
+        if respawns:
+            facts.append(f"inimigos mortos voltam em {', '.join(f'{x}s' for x in respawns)}")
+        up = [w.label for w in self.objectives.active_windows(now_s) if w.alive]
+        facts.append(f"objetivos vivos: {', '.join(up) if up else 'nenhum'}")
+        if any(ev.name == "InhibKilled" and snap.event_is_ally(ev) for ev in snap.events[-40:]):
+            facts.append("seu time já derrubou inibidor nesta partida")
+        if snap.me.is_dead:
+            facts.append(f"o jogador está MORTO por {int(snap.me.respawn_timer)}s")
+
+        if diff >= 2:
+            guide = (
+                "Vantagem numérica: diga UMA conversão que caiba no tempo de respawn inimigo "
+                "(terminar o jogo se todos morreram e a base está aberta; senão Barão/Ancião, inibidor, torre ou dragão)."
+            )
+        elif diff <= -2:
+            guide = "Desvantagem numérica: diga o que ceder e o que defender. Nada de contestar objetivo agora."
+        else:
+            guide = "Números parecidos: diga se vale resetar e comprar ou segurar posição para o próximo objetivo."
+        return CoachTrigger(
+            kind="AFTER_FIGHT",
+            reason=f"A luta acabou agora. {'; '.join(facts)}. {guide}",
+            needs_vision=False,
+            priority="alta",
+        )
+
+    def _big_buff_taken(self, snap: GameSnapshot) -> CoachTrigger | None:
+        now_s = snap.game_time_s
+        for ev in snap.events:
+            is_elder = ev.name == "DragonKill" and str(ev.extra.get("DragonType", "")).lower() == "elder"
+            if not (ev.name == "BaronKill" or is_elder) or ev.event_id in self._handled_events:
+                continue
+            is_ally = snap.event_is_ally(ev)
+            if now_s - ev.time_s > 25.0 or is_ally is None:
+                self._handled_events.add(ev.event_id)
+                continue
+            self._handled_events.add(ev.event_id)
+            name = "Ancião" if is_elder else "Barão"
+            guide = (
+                "Diga como usar o buff: resetar rápido, agrupar e cercar qual rota, sem luta desnecessária."
+                if is_ally
+                else "Diga como segurar: limpar wave de longe, não brigar no rio e quem não pode ser pego sozinho."
+            )
+            return CoachTrigger(
+                kind="BUFF_TAKEN",
+                reason=(
+                    f"{'SEU time' if is_ally else 'O INIMIGO'} acabou de fazer o {name}. "
+                    f"{snap.allies_alive} aliados vivos x {snap.enemies_alive} inimigos vivos. {guide}"
+                ),
+                needs_vision=False,
+                priority="alta",
+            )
+        return None
+
+    def _death_review(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Revisão na tela de morte (hora boa de falar, porque não atrapalha a mecânica)."""
+        now_s = snap.game_time_s
+        if (
+            not snap.me.is_dead
+            or snap.me.respawn_timer < 8.0
+            or self._died_at_s <= self._last_death_review_s
+            # O próprio abate conta como combate por alguns segundos, então dá folga para a revisão.
+            or now_s - self._died_at_s > self.DEATH_REVIEW_TTL_S + CombatMonitor.CALM_AFTER_KILL_S
+            or now_s - self._last_death_review_s < 75.0
+        ):
+            return None
+        self._last_death_review_s = now_s
+        deaths = [ev for ev in snap.events if ev.name == "ChampionKill" and _is_me(snap, ev.victim)]
+        how = ""
+        if deaths:
+            killer = snap.player_by_name(deaths[-1].killer)
+            helpers = [p.champion for p in map(snap.player_by_name, deaths[-1].assisters) if p is not None]
+            how = f" Morreu para {killer.champion if killer else 'torre/minions'}"
+            how += f" com ajuda de {', '.join(helpers)}." if helpers else " sozinho."
+            if killer is not None:
+                same = sum(1 for ev in deaths if snap.player_by_name(ev.killer) is killer)
+                if same >= 2:
+                    how += f" É a {same}ª morte para {killer.champion} na partida."
+        focus = (
+            "ajuste de postura/item e o que fazer ao voltar para a lane"
+            if snap.phase == "early_lane"
+            else f"o que o time deve ceder ou defender nos {int(snap.me.respawn_timer)}s até ele nascer e para onde ir depois"
+        )
+        return CoachTrigger(
+            kind="DEATH_REVIEW",
+            reason=f"O jogador morreu e está na tela de respawn.{how} Dê 1 orientação construtiva e calma: {focus}.",
+            needs_vision=False,
+            priority="normal",
+        )
+
+    def _objective_soon(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Alerta de objetivo próximo (45s a 75s antes de nascer)."""
+        now_s = snap.game_time_s
+        if not self.can_speak(now_s, urgent=True):
+            return None
+        for w in self.objectives.active_windows(now_s):
+            secs = w.seconds_until(now_s)
+            if not (45.0 <= secs <= 75.0) or w.key in self._warned_objectives:
+                continue
+            self._warned_objectives.add(w.key)
+            if snap.me.is_dead:
+                guide = f"O jogador está morto por {int(snap.me.respawn_timer)}s: diga se dá tempo de disputar e o que preparar."
+            elif snap.phase == "early_lane":
+                guide = (
+                    "Avalie a tela/minimapa e diga se o Mid deve empurrar a wave agora para garantir "
+                    "prioridade e resetar ou rotacionar."
+                )
+            else:
+                guide = (
+                    "Diga o plano de grupo: resetar já, empurrar a side e chegar primeiro com visão, "
+                    "ou trocar por outro objetivo se o time estiver em desvantagem."
+                )
+            soul = self.objectives.soul_note() if "Dragão" in w.label else ""
+            return CoachTrigger(
+                kind="OBJECTIVE_SOON",
+                reason=f"{w.label} nasce em {int(secs)} segundos{soul}. {guide}",
+                needs_vision=not snap.me.is_dead,
+                priority="alta",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Avisos que só existem na fase de rotas
+    # ------------------------------------------------------------------
+    def _lane_warnings(self, snap: GameSnapshot) -> CoachTrigger | None:
+        now_s = snap.game_time_s
+        # Janela do 1º gank da Season 2026 (02:20-02:55, quando a selva nasce ~30s mais cedo!)
+        if (
+            not self._first_gank_warned
             and 140.0 <= now_s <= 175.0
             and snap.enemy_jungler is not None
             and not snap.enemy_jungler.is_dead
-            and self._can_speak(now_s, urgent=True)
+            and self.can_speak(now_s, urgent=True)
         ):
             self._first_gank_warned = True
             jg_name = snap.enemy_jungler.champion
@@ -285,98 +551,109 @@ class TriggerEngine:
                 priority="alta",
             )
 
-        # 4. Oponente do Mid pegou nível 6 ANTES de você (perigo de Flash + Ult imediato!)
+        # Oponente do Mid pegou nível 6 ANTES de você (perigo de Flash + Ult imediato!)
+        opp = snap.lane_opponent
         if (
-            is_sr
-            and not self._enemy_lvl6_warned
-            and snap.lane_opponent is not None
-            and not snap.lane_opponent.is_dead
-            and snap.lane_opponent.level >= 6
+            not self._enemy_lvl6_warned
+            and opp is not None
+            and not opp.is_dead
+            and opp.level >= 6
             and snap.me.level < 6
-            and self._can_speak(now_s, urgent=True)
+            and self.can_speak(now_s, urgent=True)
         ):
             self._enemy_lvl6_warned = True
-            opp_name = snap.lane_opponent.champion
             return CoachTrigger(
                 kind="ENEMY_LEVEL6_DANGER",
                 reason=(
-                    f"ALERTA NÍVEL 6: {opp_name} acabou de bater nível 6 enquanto você ainda está nível {snap.me.level}. "
+                    f"ALERTA NÍVEL 6: {opp.champion} está nível {opp.level} enquanto você ainda está nível {snap.me.level}. "
                     "Avise imediatamente para respeitar distância e evitar all-in até você igualar o nível 6."
                 ),
                 needs_vision=False,
                 priority="alta",
             )
+        return None
 
-        # 5. Alerta de objetivo próximo (45s a 75s antes de nascer) — foco em prioridade de Mid!
-        if is_sr and self._can_speak(now_s, urgent=True):
-            for w in self.objectives.active_windows(now_s):
-                secs = w.seconds_until(now_s)
-                if 45.0 <= secs <= 75.0 and w.key not in self._warned_objectives:
-                    self._warned_objectives.add(w.key)
-                    return CoachTrigger(
-                        kind="OBJECTIVE_SOON",
-                        reason=(
-                            f"{w.label} nasce em {int(secs)} segundos. Avalie a tela/minimapa e diga "
-                            f"se o Mid deve empurrar a wave agora para garantir prioridade e resetar ou rotacionar."
-                        ),
-                        needs_vision=True,
-                        priority="alta",
-                    )
-
-        # 6. Primeira torre do Bot caiu -> momento clássico de trocar Mid para Side Lane!
-        bot_turret_down = any(
-            ev.name == "TurretKilled" and "L0" in str(ev.extra.get("TurretKilled", ""))
+    def _side_swap(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """1ª torre do Bot caiu -> momento clássico de trocar Mid para Side Lane (só até 18:00)."""
+        now_s = snap.game_time_s
+        if self._side_swap_warned or not (420.0 <= now_s <= 1080.0) or not self.can_speak(now_s):
+            return None
+        fallen = [
+            (ev, parse_structure_name(str(ev.extra.get("TurretKilled", ""))))
             for ev in snap.events
+            if ev.name == "TurretKilled"
+        ]
+        recent_bot = [team for ev, (team, lane) in fallen if lane == "BOT" and now_s - ev.time_s <= 90.0]
+        if not recent_bot:
+            return None
+        self._side_swap_warned = True
+        whose = "aliada" if recent_bot[-1] == snap.me.team else "inimiga"
+        tp_rule = (
+            "como você tem Teleporte, vá para a side oposta ao próximo objetivo"
+            if has_spell(snap.me, "teleport", "teleporte")
+            else "sem Teleporte, vá para a side do mesmo lado do próximo objetivo"
         )
-        if (
-            is_sr
-            and not self._side_swap_warned
-            and bot_turret_down
-            and now_s >= 420.0
-            and self._can_speak(now_s, urgent=False)
-        ):
-            self._side_swap_warned = True
-            tp_rule = (
-                "como você tem Teleporte, vá para a side oposta ao próximo objetivo"
-                if has_spell(snap.me, "teleport", "teleporte")
-                else "sem Teleporte, vá para a side do mesmo lado do próximo objetivo"
-            )
+        return CoachTrigger(
+            kind="BOT_TURRET_SIDE_SWAP",
+            reason=(
+                f"A torre {whose} do Bot caiu. Oriente o Mid em 1 frase sobre liberar o Mid para o ADC/Suporte "
+                f"e rotacionar para a side lane ({tp_rule})."
+            ),
+            needs_vision=False,
+            priority="normal",
+        )
+
+    def _enemy_item_spike(self, snap: GameSnapshot) -> CoachTrigger | None:
+        now_s = snap.game_time_s
+        if self._pending_spike is None:
+            return None
+        champ, item_name, seen_at = self._pending_spike
+        if snap.phase == "late_game" or now_s - seen_at > self.ITEM_SPIKE_TTL_S:
+            self._pending_spike = None
+            return None
+        if not self.can_speak(now_s) or (now_s - self._last_item_spike_s) < 60.0:
+            return None
+        self._pending_spike = None
+        self._last_item_spike_s = now_s
+        focus = "como ajustar a postura na wave" if snap.phase == "early_lane" else "como jogar as próximas lutas contra isso"
+        return CoachTrigger(
+            kind="ENEMY_ITEM_SPIKE",
+            reason=f"{champ} acabou de fechar {item_name}. Avise brevemente sobre esse pico de poder e {focus}.",
+            needs_vision=False,
+            priority="normal",
+        )
+
+    def _gold_to_spend(self, snap: GameSnapshot) -> CoachTrigger | None:
+        now_s = snap.game_time_s
+        if now_s < 150.0 or now_s < self._fountain_guard_until_s or not self.can_speak(now_s) or snap.me.is_full_build:
+            return None
+        since_last = now_s - self._last_gold_alert_s
+
+        if snap.phase != "early_lane":
+            # Depois da lane ouro no bolso é normal: só vale lembrar quando dá um item de verdade
+            # e nenhum objetivo grande está para nascer ou já vivo.
+            contested = any(w.seconds_until(now_s) <= 75.0 for w in self.objectives.active_windows(now_s))
+            if snap.my_gold < max(2200, self.config.high_gold_threshold) or contested or since_last < 180.0:
+                return None
+            self._last_gold_alert_s = now_s
             return CoachTrigger(
-                kind="BOT_TURRET_SIDE_SWAP",
+                kind="HIGH_GOLD_RECALL",
                 reason=(
-                    f"Uma torre da rota inferior caiu. Oriente o Mid em 1 frase sobre liberar o Mid para o ADC/Suporte "
-                    f"e rotacionar para a side lane ({tp_rule})."
+                    f"O jogador tem {int(snap.my_gold)} de ouro sem gastar e nenhum objetivo grande nas próximas. "
+                    "Diga em 1 frase se é hora segura de base, conforme mapa e números."
                 ),
-                needs_vision=False,
+                needs_vision=True,
                 priority="normal",
             )
 
-        # 7. Spike de item grande do oponente de rota ou jungler inimigo
-        new_spike = self._detect_new_enemy_spike(snap)
-        if new_spike and self._can_speak(now_s, urgent=False) and (now_s - self._last_item_spike_s) >= 60.0:
-            champ, item_name = new_spike
-            self._last_item_spike_s = now_s
-            return CoachTrigger(
-                kind="ENEMY_ITEM_SPIKE",
-                reason=(
-                    f"{champ} acabou de fechar {item_name}. Avise brevemente sobre esse pico de poder "
-                    f"e como ajustar a postura na wave."
-                ),
-                needs_vision=False,
-                priority="normal",
-            )
-
-        # 8. Janela perfeita de Crash + Recall na Wave de Canhão (estilo Challenger!)
+        # Janela perfeita de Crash + Recall na Wave de Canhão (estilo Challenger!)
         wc = analyze_wave_clock(now_s)
         if (
-            is_sr
-            and 180.0 <= now_s <= 900.0
-            and now_s >= self._fountain_guard_until_s
+            now_s >= 180.0
             and snap.my_gold >= 900.0
             and wc.next_is_cannon
             and 14.0 <= wc.seconds_to_next_mid_meet <= 32.0
-            and self._can_speak(now_s, urgent=False)
-            and (now_s - self._last_gold_alert_s) >= 90.0
+            and since_last >= 90.0
         ):
             self._last_gold_alert_s = now_s
             self._last_wave_check_s = now_s
@@ -391,16 +668,8 @@ class TriggerEngine:
                 priority="normal",
             )
 
-        # 9. Ouro acumulado no bolso (hora de planejar crash de wave + recall limpo)
-        gold_limit = self.config.high_gold_threshold
-        if (
-            is_sr
-            and now_s >= 150.0
-            and now_s >= self._fountain_guard_until_s
-            and snap.my_gold >= gold_limit
-            and self._can_speak(now_s, urgent=False)
-            and (now_s - self._last_gold_alert_s) >= 95.0
-        ):
+        # Ouro acumulado no bolso (hora de planejar crash de wave + recall limpo)
+        if snap.my_gold >= self.config.high_gold_threshold and since_last >= 95.0:
             self._last_gold_alert_s = now_s
             self._last_wave_check_s = now_s
             return CoachTrigger(
@@ -412,81 +681,75 @@ class TriggerEngine:
                 needs_vision=True,
                 priority="normal",
             )
+        return None
 
-        # 10. Vida baixa na lane (evitar morrer de bobeira por ganância)
+    def _low_hp(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Vida baixa na lane (evitar morrer de bobeira por ganância)."""
+        now_s = snap.game_time_s
         if (
-            is_sr
-            and 120.0 <= now_s <= 960.0
-            and now_s >= self._fountain_guard_until_s
-            and snap.hp_pct <= 0.34
-            and snap.my_gold >= 600
-            and self._can_speak(now_s, urgent=True)
-            and (now_s - self._last_low_hp_alert_s) >= 80.0
+            snap.phase != "early_lane"
+            or now_s < 120.0
+            or now_s < self._fountain_guard_until_s
+            or snap.hp_pct > 0.34
+            or snap.my_gold < 600
+            or not self.can_speak(now_s, urgent=True)
+            or (now_s - self._last_low_hp_alert_s) < 80.0
         ):
-            self._last_low_hp_alert_s = now_s
-            return CoachTrigger(
-                kind="LOW_HP_DANGER",
-                reason=(
-                    f"O jogador está com pouca vida ({int(snap.hp_pct * 100)}%) e {int(snap.my_gold)} de ouro. "
-                    f"Veja na tela/minimapa se há risco de dive ou gank e sugira se vale resetar agora."
-                ),
-                needs_vision=True,
-                priority="alta",
-            )
-
-        # 11. Check-in proativo de wave + minimapa (pula se acabou de sair da base/comprar item!)
-        interval = (
-            self.config.lane_check_interval_s
-            if snap.phase == "early_lane"
-            else self.config.macro_check_interval_s
+            return None
+        self._last_low_hp_alert_s = now_s
+        return CoachTrigger(
+            kind="LOW_HP_DANGER",
+            reason=(
+                f"O jogador está com pouca vida ({int(snap.hp_pct * 100)}%) e {int(snap.my_gold)} de ouro. "
+                f"Veja na tela/minimapa se há risco de dive ou gank e sugira se vale resetar agora."
+            ),
+            needs_vision=True,
+            priority="alta",
         )
+
+    def _periodic_check(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Check-in periódico: wave na fase de rotas, macro depois dela (sempre pode ficar calado)."""
+        now_s = snap.game_time_s
+        in_lane = snap.phase == "early_lane"
+        interval = self.config.lane_check_interval_s if in_lane else self.config.macro_check_interval_s
         if (
-            is_sr
-            and self.config.enable_vision
-            and now_s >= 95.0
-            and now_s >= self._fountain_guard_until_s
-            and (now_s - self._last_wave_check_s) >= interval
-            and self._can_speak(now_s, urgent=False)
+            not self.config.enable_vision
+            or now_s < 95.0
+            or now_s < self._fountain_guard_until_s
+            or (now_s - self._last_wave_check_s) < interval
+            or not self.can_speak(now_s)
         ):
-            self._last_wave_check_s = now_s
-            if snap.phase == "early_lane":
-                reason = (
+            return None
+        self._last_wave_check_s = now_s
+        if in_lane:
+            return CoachTrigger(
+                kind="WAVE_CHECK",
+                reason=(
                     "Check-in proativo da fase de rotas (Mid). Compare os 2 quadros da wave e o minimapa: "
                     "veja para qual lado os minions estão andando e diga se deve puxar, fazer slow push, "
                     "freezar, dar recall ou jogar colado no lado seguro — OU fique em silêncio se nada relevante mudou."
-                )
-            else:
-                reason = (
-                    "Check-in proativo de mid/late game. Analise a tela e o minimapa: avalie side lane, "
-                    "empurrar mid antes de objetivo ou risco de pickoff — OU fique em silêncio se nada mudou."
-                )
-            return CoachTrigger(
-                kind="WAVE_CHECK",
-                reason=reason,
+                ),
                 needs_vision=True,
                 priority="normal",
             )
+        big = self.objectives.big_objectives_up(now_s)
+        focus = (
+            f"{' e '.join(big)} VIVO: priorize visão, agrupar e não ser pego sozinho."
+            if big
+            else "Veja qual side está mais empurrada contra você, quem está sozinho e onde agrupar."
+        )
+        return CoachTrigger(
+            kind="MACRO_CHECK",
+            reason=(
+                f"Check-in de macro ({'late' if snap.phase == 'late_game' else 'mid'} game). {focus} "
+                "Se a tela mostrar luta acontecendo ou nada importante mudou, fique em silêncio. "
+                "Proibido falar de freeze, slow push, nível 6 ou primeiro recall."
+            ),
+            needs_vision=True,
+            priority="normal",
+        )
 
-        return None
 
-    def _record_enemy_items(self, snap: GameSnapshot) -> None:
-        for e in snap.enemies:
-            for it in e.completed_items:
-                self._seen_enemy_completed_items.add((e.champion, it.item_id))
-
-    def _detect_new_enemy_spike(self, snap: GameSnapshot) -> tuple[str, str] | None:
-        watched: list[str] = []
-        if snap.lane_opponent:
-            watched.append(snap.lane_opponent.champion)
-        if snap.enemy_jungler:
-            watched.append(snap.enemy_jungler.champion)
-
-        found: tuple[str, str] | None = None
-        for e in snap.enemies:
-            for it in e.completed_items:
-                key = (e.champion, it.item_id)
-                if key not in self._seen_enemy_completed_items:
-                    self._seen_enemy_completed_items.add(key)
-                    if found is None and e.champion in watched:
-                        found = (e.champion, it.name)
-        return found
+def _is_me(snap: GameSnapshot, name: str) -> bool:
+    player = snap.player_by_name(name)
+    return player is not None and player.is_me

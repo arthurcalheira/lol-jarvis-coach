@@ -305,6 +305,11 @@ class DataDragonClient:
     def get_item_meta(self, item_id: int) -> DDragonItemMeta | None:
         return self._items_by_id.get(item_id)
 
+    def item_cost(self, item_id: int) -> tuple[int, bool] | None:
+        """(custo total, é bota?) se o catálogo já estiver em memória; nunca acessa a rede."""
+        meta = self._items_by_id.get(item_id)
+        return None if meta is None else (meta.total_gold, "Boots" in meta.tags)
+
     def champion_name_by_id(self, champ_id: int) -> str:
         if champ_id <= 0:
             return ""

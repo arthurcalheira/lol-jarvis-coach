@@ -368,6 +368,8 @@ def has_spell(player: PlayerInfo, *hints: str) -> bool:
 def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None) -> str:
     """Calcula pelo `item.json` da Riot o que você fecha agora ou quanto falta pro próximo spike."""
     gold = int(snap.my_gold)
+    if snap.me.is_full_build:
+        return f"Build completa, {gold}g livres: só elixir e ward de controle (não precisa de base por ouro)"
     if ddragon is not None:
         owned_ids = [it.item_id for it in snap.me.items if it.slot != 6 and it.item_id > 0]
         owned_counts: dict[int, int] = {}
@@ -384,6 +386,11 @@ def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None
                 target = ddragon.get_item_meta(target_id)
                 if target is None or not target.purchasable or not target.on_sr or target.total_gold < 1100:
                     continue
+                if target_id in owned_counts:
+                    continue
+                # Botas melhoradas a partir de botas já prontas vêm da missão de rota, não da loja.
+                if "Boots" in target.tags and "Boots" in meta.tags and meta.total_gold > 300:
+                    continue
                 # Calcula custo restante subtraindo componentes da receita que o jogador já possui
                 temp_counts = dict(owned_counts)
                 owned_value = 0
@@ -393,7 +400,9 @@ def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None
                         comp_meta = ddragon.get_item_meta(comp_id)
                         if comp_meta is not None:
                             owned_value += comp_meta.total_gold
-                remaining = max(0, target.total_gold - owned_value)
+                remaining = target.total_gold - owned_value
+                if remaining <= 0:
+                    continue
                 prev = upgrade_candidates.get(target_id)
                 if prev is None or remaining < prev[0]:
                     upgrade_candidates[target_id] = (remaining, target.name, target.total_gold)
@@ -420,6 +429,10 @@ def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None
                 missing, name, _ = near[0]
                 return f"Faltam só {missing}g para fechar {name} (segure mais 1-2 waves se for seguro)"
 
+    # Daqui para baixo são compras de PRIMEIRO recall: não fazem sentido com item grande já fechado.
+    if snap.phase != "early_lane" or snap.me.completed_items:
+        return ""
+
     # Fallback específico do campeão (ex: Irelia 900g Cetro Vampírico, Akali 1100g Alternador, Ahri 1200g Capítulo)
     my_slug = normalize_champ_slug(snap.me.raw_champion_name or snap.me.champion)
     if my_slug in CHAMPION_RECALL_BREAKPOINTS:
@@ -441,7 +454,9 @@ def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None
     return ""
 
 
-def _detect_enemy_item_counters(snap: GameSnapshot, ddragon: DataDragonClient | None) -> list[str]:
+def _detect_enemy_item_counters(
+    snap: GameSnapshot, ddragon: DataDragonClient | None, my_damage: str = "MIXED"
+) -> list[str]:
     """Detecta se o time inimigo já fechou muita RM, Armadura ou itens de cura."""
     mr_builders = 0
     armor_builders = 0
@@ -469,9 +484,9 @@ def _detect_enemy_item_counters(snap: GameSnapshot, ddragon: DataDragonClient | 
             armor_builders += 1
 
     notes: list[str] = []
-    if mr_builders >= 2:
+    if mr_builders >= 2 and my_damage != "AD":
         notes.append(f"{mr_builders} inimigos com RM -> penetração mágica (Criptoflora/Cajado do Vazio) ganha muito valor")
-    if armor_builders >= 2:
+    if armor_builders >= 2 and my_damage != "AP":
         notes.append(f"{armor_builders} inimigos com Armadura -> penetração física (Serylda/Lembranças do Lorde) ganha valor")
     return notes
 
@@ -479,23 +494,24 @@ def _detect_enemy_item_counters(snap: GameSnapshot, ddragon: DataDragonClient | 
 def analyze_matchup_and_threats(snap: GameSnapshot, ddragon: DataDragonClient | None = None) -> str:
     """Gera bloco compacto de inteligência Challenger/Faker para injetar no prompt do Jarvis."""
     lines: list[str] = []
+    in_lane = snap.phase == "early_lane"
 
-    # 1. Relógio exato de waves / canhão
-    wc = analyze_wave_clock(snap.game_time_s)
-    lines.append(f"WAVE CLOCK: {wc.summary}")
+    # 1. Relógio exato de waves / canhão (só orienta recall na fase de rotas)
+    if in_lane:
+        lines.append(f"WAVE CLOCK: {analyze_wave_clock(snap.game_time_s).summary}")
 
     # 1b. Playbook Challenger específico da pool do jogador (Irelia / Akali / Ahri)
     my_slug = normalize_champ_slug(snap.me.raw_champion_name or snap.me.champion)
     playbook = CHAMPION_POOL_PLAYBOOK.get(my_slug)
     if playbook:
-        phase_key = "early" if snap.phase == "early_lane" else "mid_late"
+        phase_key = "early" if in_lane else "mid_late"
         lines.append(f"PLAYBOOK DO CAMPEÃO: {playbook[phase_key]}")
 
     # 2. Matchup Mid (arquétipo + alcance real + diff real + feitiços + runa)
     my_prof = get_champ_profile(snap.me.champion, snap.me.raw_champion_name, ddragon=ddragon)
     my_ranged = (snap.my_attack_range >= 300.0) if snap.my_attack_range > 0 else my_prof.ranged
 
-    if snap.lane_opponent:
+    if in_lane and snap.lane_opponent:
         opp = snap.lane_opponent
         opp_prof = get_champ_profile(opp.champion, opp.raw_champion_name, ddragon=ddragon)
         cs_diff = snap.me.cs - opp.cs
@@ -552,27 +568,28 @@ def analyze_matchup_and_threats(snap: GameSnapshot, ddragon: DataDragonClient | 
         if len(cc_champs) >= 3:
             threats.append("CC pesado inimigo -> Tenacidade/Banshee/posicionamento")
 
-        if snap.enemy_jungler:
+        if in_lane and snap.enemy_jungler:
             jg_prof = get_champ_profile(
                 snap.enemy_jungler.champion, snap.enemy_jungler.raw_champion_name, ddragon=ddragon
             )
             if jg_prof.early_ganker:
                 threats.append(f"{snap.enemy_jungler.champion} é jungler de gank agressivo cedo")
 
-        threats.extend(_detect_enemy_item_counters(snap, ddragon=ddragon))
+        threats.extend(_detect_enemy_item_counters(snap, ddragon, my_prof.damage))
         lines.append("INTEL DE COMPOSIÇÃO: " + " | ".join(threats))
 
-    # 5. Alerta de troca Mid -> Side lane após queda de torre do bot ou 14:00
-    bot_turret_down = any(
-        ev.name == "TurretKilled" and "L0" in str(ev.extra.get("TurretKilled", ""))
-        for ev in snap.events
-    )
-    if bot_turret_down or snap.game_time_s >= 870.0:
+    # 5. Troca Mid -> Side lane (mid game). No late a prioridade é número e objetivo, não side.
+    if snap.phase == "mid_game" or (in_lane and snap.turrets_down(lane="BOT")):
         tp_note = (
             "Você tem TP: empurre side oposta ao objetivo e junte se precisar."
             if has_spell(snap.me, "teleport", "teleporte")
             else "Sem TP: jogue na side do MESMO lado do próximo objetivo."
         )
-        lines.append(f"MACRO MID/LATE: {tp_note}")
+        lines.append(f"MACRO MID GAME: {tp_note}")
+    elif snap.phase == "late_game":
+        lines.append(
+            f"MACRO LATE GAME: {snap.allies_alive} aliados vivos x {snap.enemies_alive} inimigos vivos. "
+            "Não morra sozinho em side; jogue em torno de Barão/Ancião com visão."
+        )
 
     return "\n".join(lines)

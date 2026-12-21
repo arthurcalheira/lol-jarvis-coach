@@ -21,7 +21,8 @@ from .config import Config
 from .ddragon import DataDragonClient
 from .lcu import DraftSnapshot
 from .live_api import GameSnapshot
-from .mid_knowledge import analyze_draft_for_pool, analyze_matchup_and_threats
+from .mid_knowledge import analyze_draft_for_pool
+from .prompts import GAME_PLAN_RULES, build_match_context
 from .screen import ScreenCapture
 from .triggers import CoachTrigger
 
@@ -34,34 +35,21 @@ PERFIL E POOL DO JOGADOR:
 - O jogador é MONO {main_champion} no {role}. Se {main_champion} estiver banida ou pega pelo inimigo, \
 as reservas oficiais dele são: {backup_champions}.
 - No Champ Select, recomende APENAS dentro dessa pool ({main_champion} se livre; ou escolha entre {backup_champions} \
-conforme a comp inimiga). Na partida, dê calls calibradas para a mecânica exata do campeão que ele está jogando \
-(ex.: Irelia -> 4 stacks de passiva, corrida do nv2, freeze/pull para pista longa de Q, 1º recall 900g Cetro Vampírico e spike de BORK; \
-Akali -> preservar vida nv1-2, guardar W contra gank, spike nv6; Ahri -> prio de wave com Q, guardar E contra dashes, roam nv6).
+conforme a comp inimiga). Na partida, calibre a call pela mecânica do campeão que ele está jogando (veja PLAYBOOK DO CAMPEÃO).
 
 VOZ, RITMO E PERSONALIDADE (JARVIS + PRO COACH):
 - Calmo, cirúrgico, confiante e parceiro — como o Jarvis do Homem de Ferro com leitura de jogo de pro player.
 - NUNCA use saudações ("Olá", "Oi", "E aí"), nem clichês genéricos ("farme bem", "tenha cuidado"). Vá direto à ação exata.
-- Máximo de 1 a 2 frases curtas (até ~26 palavras no total) para não atrapalhar a mecânica na lane.
+- Máximo de 1 a 2 frases curtas (até ~26 palavras no total) para não atrapalhar a mecânica.
 - Use termos naturais do LoL brasileiro: wave, puxar, crashar, freezar, slow push, tempo, recall, prio, \
 gank, ward, roam, spike, canhão, side, dragão, larvas, arauto, barão.
 
-MÉTODO DE LEITURA CHALLENGER NO MID (SEMPRE CONECTE OS 4 PONTOS):
-1. Estado da Wave (compare Imagem 1 vs Imagem 2 quando houver 2 quadros para saber a direção real dos minions).
-2. Tempo & Wave de Canhão (use o WAVE CLOCK e o ouro/próximo item para indicar crash + recall sem perder minions).
-3. Posição do Jungler & Lado Seguro (use o rastreador do minimapa: jungler visto top -> jogue colado no bot, e vice-versa).
-4. Objetivo & Macro (45-60s antes de Dragão/Larvas/Arauto/Barão -> puxar Mid para prio/reset; após queda da torre bot -> side lane conforme TP).
-- Regras rígidas de wave:
-  * Precisa dar recall (ouro de compra ou vida baixa) ou rotacionar? Crashar a wave até a torre inimiga.
-  * Inimigo ausente ou sem recurso com wave voltando pra você? Freezar perto da sua torre ou montar slow push.
-  * NUNCA sugira "freezar" se a wave já estiver empurrada para a torre inimiga ou se um objetivo nasce em <60s.
-- Timers oficiais Season 2026: 1ª wave Mid ~01:05, 1º gank ~02:20-02:55, Dragão 5:00 (+5:00; Ancião +6:00 pós-Alma), \
-Larvas do Vazio 8:00 (únicas, saem 14:45), Arauto 15:00 (sai 19:45), Barão 20:00 (+6:00). Atakhan NÃO existe.
+- Quando houver 2 quadros, compare Imagem 1 e Imagem 2 para saber a direção real dos minions.
 
-HONESTIDADE E FAIR PLAY (RIOT):
-- Fale APENAS com base nos dados reais enviados, no rastreador do minimapa e no que você enxerga claramente na imagem.
-- Se não vir a wave com clareza (loja, Tab, base, câmera fora da lane), NÃO invente posição de minions.
-- NUNCA estime cooldown de ultimate inimiga nem invente informação escondida na névoa de guerra.
-"""
+{game_plan_rules}"""
+
+# Check-ins de rotina: podem ficar calados e são pulados com a tela parada.
+PERIODIC_TRIGGERS = frozenset({"WAVE_CHECK", "MACRO_CHECK"})
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
@@ -171,6 +159,7 @@ class GeminiBrain:
             rank=config.player_rank,
             main_champion=config.main_champion,
             backup_champions=" ou ".join(config.backup_champions),
+            game_plan_rules=GAME_PLAN_RULES,
         )
 
     @property
@@ -184,7 +173,8 @@ class GeminiBrain:
     def remember_spoken(self, tag: str, text: str) -> None:
         """Sincroniza memória quando a fala veio do modo Live ou do rastreador do minimapa."""
         clean = text.strip()
-        if clean:
+        # A call que o próprio cérebro gerou volta pela transcrição da voz Live: não guarda em dobro.
+        if clean and not is_repetitive(clean, list(self._recent_calls)):
             self._recent_calls.append(f"[{tag}] {clean}")
 
     def _get_client(self) -> Any:
@@ -306,52 +296,41 @@ class GeminiBrain:
                 pass
         return types.GenerateContentConfig(**kwargs)
 
-    def _generate(self, contents: list[Any], thinking_level: str, json_mode: bool = False) -> str:
-        client = self._get_client()
+    def _run_with_failover(self, attempt: Callable[[str, bool], str], can_retry: Callable[[], bool]) -> str:
+        """Tenta `attempt(modelo, usa_thinking)` em cada modelo, respeitando cooldown e erros de parâmetro.
+
+        `can_retry` devolve False quando a resposta já começou a ser falada: trocar de modelo nessa
+        hora faria o jogador ouvir duas respostas.
+        """
         candidates = self._candidate_models()
         last_exc: Exception | None = None
         saw_rate_limit = False
 
         for idx, model_name in enumerate(candidates):
             use_thinking = model_name not in self._thinking_unsupported_models
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=self._make_config(thinking_level, json_mode, use_thinking),
-                )
-                self._active_model = model_name
-                return (getattr(response, "text", None) or "").strip()
-            except Exception as exc:
-                should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
-
-                # Erro de parâmetro thinking nesse modelo: tenta o mesmo modelo sem thinking_config.
-                if use_thinking and is_thinking_err and not should_failover:
-                    self._thinking_unsupported_models.add(model_name)
-                    try:
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=contents,
-                            config=self._make_config(thinking_level, json_mode, False),
-                        )
-                        self._active_model = model_name
-                        return (getattr(response, "text", None) or "").strip()
-                    except Exception as exc2:
-                        exc = exc2
-                        should_failover, is_rl, _ = self._classify_api_error(exc2)
-
-                if should_failover:
+            while True:
+                try:
+                    text = attempt(model_name, use_thinking)
+                    self._active_model = model_name
+                    return text
+                except Exception as exc:
+                    if not can_retry():
+                        raise
+                    should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
+                    # Erro de parâmetro thinking nesse modelo: tenta o mesmo modelo sem thinking_config.
+                    if use_thinking and is_thinking_err and not should_failover:
+                        self._thinking_unsupported_models.add(model_name)
+                        use_thinking = False
+                        continue
+                    if not should_failover:
+                        raise
                     last_exc = exc
                     saw_rate_limit = saw_rate_limit or is_rl
-                    cooldown = 60.0 if not is_rl else 45.0
-                    self._model_cooldown_until[model_name] = time.monotonic() + cooldown
+                    self._model_cooldown_until[model_name] = time.monotonic() + (45.0 if is_rl else 60.0)
                     if idx + 1 < len(candidates):
-                        nxt = candidates[idx + 1]
                         reason = "cota temporária (429)" if is_rl else "alta demanda (503)"
-                        print(f"[CÉREBRO] {model_name} com {reason} -> alternando para {nxt}...")
-                        continue
+                        print(f"[CÉREBRO] {model_name} com {reason} -> alternando para {candidates[idx + 1]}...")
                     break
-                raise
 
         if saw_rate_limit:
             self._rate_limit_until = time.monotonic() + 45.0
@@ -363,6 +342,19 @@ class GeminiBrain:
             "Servidores do Gemini temporariamente sobrecarregados (503) em todos os modelos de fallback. "
             "Tente novamente em alguns segundos."
         ) from last_exc
+
+    def _generate(self, contents: list[Any], thinking_level: str, json_mode: bool = False) -> str:
+        client = self._get_client()
+
+        def _attempt(model_name: str, use_thinking: bool) -> str:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=self._make_config(thinking_level, json_mode, use_thinking),
+            )
+            return (getattr(response, "text", None) or "").strip()
+
+        return self._run_with_failover(_attempt, can_retry=lambda: True)
 
     def _generate_stream(
         self,
@@ -379,11 +371,14 @@ class GeminiBrain:
                 on_sentence(full)
             return full
 
-        candidates = self._candidate_models()
-        last_exc: Exception | None = None
-        saw_rate_limit = False
+        emitted = False
 
-        def _consume(model_name: str, use_thinking: bool, state: dict[str, bool]) -> str:
+        def _emit(sentence: str) -> None:
+            nonlocal emitted
+            emitted = True
+            on_sentence(sentence)
+
+        def _attempt(model_name: str, use_thinking: bool) -> str:
             buf = ""
             full_parts: list[str] = []
             for chunk in stream_fn(
@@ -400,63 +395,16 @@ class GeminiBrain:
                     continue
                 ready, buf = split_ready_sentences(buf)
                 for sentence in ready:
-                    state["emitted"] = True
-                    on_sentence(sentence)
+                    _emit(sentence)
 
             full_text = "".join(full_parts).strip()
             if "SILENCIO" in full_text.upper():
                 return ""
-            tail = buf.strip()
-            if tail:
-                state["emitted"] = True
-                on_sentence(tail)
-            elif not state["emitted"] and full_text:
-                state["emitted"] = True
-                on_sentence(full_text)
+            if buf.strip():
+                _emit(buf.strip())
             return full_text
 
-        for idx, model_name in enumerate(candidates):
-            use_thinking = model_name not in self._thinking_unsupported_models
-            state = {"emitted": False}
-            try:
-                text = _consume(model_name, use_thinking, state)
-                self._active_model = model_name
-                return text
-            except Exception as exc:
-                if state["emitted"]:
-                    raise
-                should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
-
-                if use_thinking and is_thinking_err and not should_failover:
-                    self._thinking_unsupported_models.add(model_name)
-                    try:
-                        text = _consume(model_name, False, state)
-                        self._active_model = model_name
-                        return text
-                    except Exception as exc2:
-                        if state["emitted"]:
-                            raise
-                        exc = exc2
-                        should_failover, is_rl, _ = self._classify_api_error(exc2)
-
-                if should_failover:
-                    last_exc = exc
-                    saw_rate_limit = saw_rate_limit or is_rl
-                    cooldown = 60.0 if not is_rl else 45.0
-                    self._model_cooldown_until[model_name] = time.monotonic() + cooldown
-                    if idx + 1 < len(candidates):
-                        nxt = candidates[idx + 1]
-                        reason = "cota temporária (429)" if is_rl else "alta demanda (503)"
-                        print(f"[CÉREBRO] {model_name} com {reason} -> alternando para {nxt}...")
-                        continue
-                    break
-                raise
-
-        if saw_rate_limit:
-            self._rate_limit_until = time.monotonic() + 45.0
-            raise RuntimeError("Limite temporário da API atingido em todos os modelos (429).") from last_exc
-        self._rate_limit_until = time.monotonic() + 30.0
-        raise RuntimeError("Servidores do Gemini temporariamente sobrecarregados (503).") from last_exc
+        return self._run_with_failover(_attempt, can_retry=lambda: not emitted)
 
     def proactive_check(
         self,
@@ -465,6 +413,7 @@ class GeminiBrain:
         objectives_text: str,
         capture: ScreenCapture | None = None,
         map_memory: str = "",
+        match_memory: str = "",
         force_speak: bool = False,
     ) -> CoachDecision:
         """Avalia estado + visão temporal (2 frames) e decide se o Jarvis deve falar agora."""
@@ -473,7 +422,7 @@ class GeminiBrain:
 
         # Tela completamente parada (menu/pausa/loading) no check-in periódico -> pula sem gastar cota!
         if (
-            trigger.kind == "WAVE_CHECK"
+            trigger.kind in PERIODIC_TRIGGERS
             and not force_speak
             and capture is not None
             and capture.prev_lane_jpeg is not None
@@ -486,17 +435,15 @@ class GeminiBrain:
             if force_speak
             else (
                 'Se não houver nada realmente novo ou útil para dizer agora (ou se a tela estiver em menu/loja/base '
-                'e o gatilho for WAVE_CHECK), responda {"falar": false, "prioridade": "normal", "fala": ""}.'
+                'ou no meio de uma luta), responda {"falar": false, "prioridade": "normal", "fala": ""}.'
             )
         )
 
-        map_block = f"\n{map_memory}" if map_memory else ""
-        mid_intel = analyze_matchup_and_threats(snapshot, ddragon=self._ddragon)
-        intel_block = f"\n\nINTELIGÊNCIA TÁTICA MID:\n{mid_intel}" if mid_intel else ""
+        context = build_match_context(snapshot, objectives_text, map_memory, match_memory, ddragon=self._ddragon)
         prompt = (
             f"GATILHO: {trigger.kind}\n"
             f"INSTRUÇÃO DO GATILHO: {trigger.reason}\n\n"
-            f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}{map_block}{intel_block}\n\n"
+            f"{context}\n\n"
             f"SUAS ÚLTIMAS FALAS (não repita a mesma coisa):\n{self._recent_memory_block()}\n\n"
             f"{silence_rule}\n"
             'Responda ESTRITAMENTE em JSON válido com este formato:\n'
@@ -521,19 +468,15 @@ class GeminiBrain:
         objectives_text: str = "",
         capture: ScreenCapture | None = None,
         map_memory: str = "",
+        match_memory: str = "",
         draft: DraftSnapshot | None = None,
         hands_free_wake_word: bool = False,
         on_sentence: Callable[[str], None] | None = None,
     ) -> str:
         """Ouve o áudio do jogador, vê a tela/partida e responde com streaming por frase."""
         if snapshot is not None:
-            map_block = f"\n{map_memory}" if map_memory else ""
-            mid_intel = analyze_matchup_and_threats(snapshot, ddragon=self._ddragon)
-            intel_block = f"\n\nINTELIGÊNCIA TÁTICA MID:\n{mid_intel}" if mid_intel else ""
-            context_block = (
-                f"ESTADO ATUAL DA PARTIDA:\n{snapshot.to_compact_context(objectives_text)}{map_block}{intel_block}\n\n"
-                f"SUAS ÚLTIMAS FALAS:\n{self._recent_memory_block()}"
-            )
+            context = build_match_context(snapshot, objectives_text, map_memory, match_memory, ddragon=self._ddragon)
+            context_block = f"{context}\n\nSUAS ÚLTIMAS FALAS:\n{self._recent_memory_block()}"
         elif draft is not None:
             context_block = f"ESTADO DO CHAMP SELECT:\n{draft.to_prompt_context()}"
         else:
@@ -619,12 +562,15 @@ class GeminiBrain:
         final_snapshot: GameSnapshot,
         match_notes: list[str],
         objectives_text: str,
+        match_memory: str = "",
     ) -> tuple[str, str]:
         """Gera (resumo_falado_2_frases, relatorio_markdown) ao fim da partida."""
-        notes_block = "\n".join(f"- {n}" for n in match_notes[-15:]) if match_notes else "- Sem anotações."
+        notes_block = "\n".join(f"- {n}" for n in match_notes[-40:]) if match_notes else "- Sem anotações."
         prompt = (
             "A partida terminou. Analise os números finais e as chamadas feitas durante o jogo.\n\n"
             f"ESTADO FINAL:\n{final_snapshot.to_compact_context(objectives_text)}\n\n"
+            f"{match_memory}\n\n"
+            "Baseie os pontos nos fatos da memória acima (cite minuto e campeão quando ajudar).\n\n"
             f"CHAMADAS DO JARVIS NA PARTIDA:\n{notes_block}\n\n"
             'Responda ESTRITAMENTE em JSON válido com este formato:\n'
             '{\n'
