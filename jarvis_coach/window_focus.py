@@ -108,6 +108,19 @@ def get_lol_window_rect() -> tuple[int, int, int, int] | None:
     return None
 
 
+def is_exclusive_fullscreen() -> bool:
+    """True se o Windows informa um jogo em Tela Cheia exclusiva (a captura GDI não funciona nela)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        state = ctypes.c_int(0)
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+            return False
+        return state.value == 3  # QUNS_RUNNING_D3D_FULL_SCREEN
+    except Exception:
+        return False
+
+
 def is_lol_window_focused(title: str | None = None, require_focus: bool = True) -> bool:
     """Retorna True se o League of Legends está em foco (ou fora do Windows/quando desativado)."""
     if not require_focus:

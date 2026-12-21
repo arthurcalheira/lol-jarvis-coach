@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import io
+import random
+import sys
+import threading
+import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from PIL import Image, ImageDraw
 
+from jarvis_coach.dxgi_capture import DxgiGrabber
+from jarvis_coach.minimap_calibration import SEARCH_RATIO, MinimapCalibrator
 from jarvis_coach.screen import ScreenCapturer, compute_motion_score, crop_and_encode, select_target_region
 
 
@@ -89,6 +97,163 @@ class TestScreenCapture(unittest.TestCase):
     def test_capturer_close_is_safe_without_handles(self) -> None:
         sc = ScreenCapturer()
         sc.close()
+        sc.close()
+        self.assertIsNone(sc.capture())
+
+    def test_many_analysis_threads_share_one_mss_handle(self) -> None:
+        """Cada objeto do mss segura uma tela inteira na RAM: criar um por análise esgotava PCs de 4 GB."""
+        fake = _FakeMss()
+        with _patched_mss(fake):
+            sc = ScreenCapturer()
+            threads = [threading.Thread(target=sc.capture) for _ in range(30)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(fake.created, 1)
+            sc.close()
+            deadline = time.monotonic() + 2.0
+            while fake.closed == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(fake.closed, 1)
+
+    def test_black_screen_switches_to_dxgi_and_reports_when_both_fail(self) -> None:
+        with _patched_mss(_FakeMss(color=(0, 0, 0))):
+            dxgi = _FakeDxgi(Image.new("RGB", (1280, 720), (90, 80, 70)))
+            sc = ScreenCapturer(dxgi=dxgi)
+            # Uma imagem preta isolada (tela de carregamento) não carrega o DXGI
+            self.assertIsNone(sc.capture())
+            self.assertIn("preta", sc.last_problem)
+            self.assertEqual(dxgi.calls, 0)
+            sc.capture()
+            sc.capture()
+            self.assertIsNotNone(sc.capture())
+            self.assertEqual(sc.active_backend, "dxgi")
+            self.assertEqual(sc.last_problem, "")
+            sc.close()
+
+            sc = ScreenCapturer(backend="dxgi", dxgi=_FakeDxgi(None))
+            self.assertIsNone(sc.capture())
+            self.assertIn("dxgi", sc.last_problem)
+            sc.close()
+
+    def test_dxgi_grabber_converts_region_and_never_blocks_caller(self) -> None:
+        class _Frame:
+            shape = (100, 200, 3)
+
+            def tobytes(self) -> bytes:
+                return bytes((10, 20, 30)) * (100 * 200)
+
+        class _Camera:
+            width, height = 1280, 720
+
+            def __init__(self, left: int) -> None:
+                desc = SimpleNamespace(DesktopCoordinates=SimpleNamespace(left=left, top=0))
+                self._output = SimpleNamespace(desc=desc)
+                self.regions: list[tuple[int, int, int, int]] = []
+                self.released = False
+
+            def grab(self, region):
+                self.regions.append(region)
+                # Logo depois de abrir, a Desktop Duplication costuma devolver None
+                return None if len(self.regions) == 1 else _Frame()
+
+            def release(self) -> None:
+                self.released = True
+
+        main, second = _Camera(0), _Camera(1280)
+
+        def _factory(device_idx=0, output_idx=0):
+            if device_idx or output_idx > 1:
+                raise IndexError
+            return second if output_idx else main
+
+        grabber = DxgiGrabber(camera_factory=_factory)
+        img = grabber.grab({"left": 1380, "top": 50, "width": 200, "height": 100})
+        assert img is not None
+        self.assertEqual(img.size, (200, 100))
+        self.assertEqual(img.getpixel((5, 5)), (10, 20, 30))
+        self.assertEqual(second.regions[0], (100, 50, 300, 150))
+        self.assertTrue(main.released)
+        grabber.close()
+
+        release = threading.Event()
+        stuck = _Camera(0)
+        stuck.grab = lambda region: release.wait(5)  # type: ignore[method-assign]
+        slow = DxgiGrabber(timeout_s=0.05, camera_factory=lambda **_kw: stuck)
+        region = {"left": 0, "top": 0, "width": 10, "height": 10}
+        t0 = time.monotonic()
+        self.assertIsNone(slow.grab(region))
+        self.assertIsNone(slow.grab(region))  # não empilha pedidos atrás do que travou
+        self.assertLess(time.monotonic() - t0, 0.5)
+        release.set()
+        slow.close()
+
+
+class TestMinimapCalibration(unittest.TestCase):
+    def test_finds_minimap_size_and_margin(self) -> None:
+        rnd = random.Random(7)
+        world = Image.new("RGB", (512, 512), (40, 60, 45))
+        dr = ImageDraw.Draw(world)
+        for _ in range(60):
+            x, y, w, h = rnd.randrange(480), rnd.randrange(480), rnd.randrange(20, 90), rnd.randrange(20, 90)
+            dr.rectangle([x, y, x + w, y + h], fill=tuple(rnd.randrange(20, 200) for _ in range(3)))
+        calibrator = MinimapCalibrator(world)
+
+        side_px = int(720 * SEARCH_RATIO)
+        for ratio, margin in ((0.18, 0.0), (0.25, 0.01), (0.31, 0.0)):
+            corner = Image.effect_noise((side_px, side_px), 60).convert("RGB")
+            size, gap = round(720 * ratio), round(720 * margin)
+            corner.paste(world.resize((size, size)), (side_px - size - gap, side_px - size - gap))
+            found = calibrator.locate(corner, "right")
+            assert found is not None
+            score, box = found
+            self.assertGreater(score, 0.6)
+            self.assertAlmostEqual(box.ratio, ratio, delta=0.006)
+            self.assertAlmostEqual(box.margin, margin, delta=0.005)
+
+        nothing = calibrator.locate(Image.effect_noise((side_px, side_px), 60).convert("RGB"), "right")
+        self.assertTrue(nothing is None or nothing[0] < 0.35)
+
+
+class _FakeMss:
+    def __init__(self, color=(60, 70, 80)) -> None:
+        self.color = color
+        self.created = 0
+        self.closed = 0
+        self.monitors = [{"left": 0, "top": 0, "width": 1280, "height": 720}] * 2
+
+    def mss(self):
+        self.created += 1
+        return self
+
+    def grab(self, region):
+        size = (region["width"], region["height"])
+        r, g, b = self.color
+        return SimpleNamespace(size=size, bgra=bytes((b, g, r, 0)) * (size[0] * size[1]))
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _patched_mss(fake: _FakeMss):
+    return mock.patch.dict(sys.modules, {"mss": SimpleNamespace(mss=fake.mss)})
+
+
+class _FakeDxgi:
+    available = True
+    last_error = "sem quadro"
+
+    def __init__(self, image) -> None:
+        self.image = image
+        self.calls = 0
+
+    def grab(self, _region):
+        self.calls += 1
+        return self.image
+
+    def close(self) -> None:
+        pass
 
 
 if __name__ == "__main__":

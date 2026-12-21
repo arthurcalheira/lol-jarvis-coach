@@ -289,7 +289,7 @@ class TriggerEngine:
         if not can_speak or self.combat.in_combat(now_s):
             return None
 
-        is_sr = snap.game_mode.upper() in {"CLASSIC", "SWIFTPLAY", "PRACTICETOOL", "TUTORIAL_MODULE_1"}
+        is_sr = snap.is_summoners_rift
 
         if not self._match_start_sent and 15.0 <= now_s <= 75.0:
             self._match_start_sent = True

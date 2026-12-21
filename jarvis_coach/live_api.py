@@ -227,6 +227,10 @@ class GameSnapshot:
         return count
 
     @property
+    def is_summoners_rift(self) -> bool:
+        return self.game_mode.upper() in {"CLASSIC", "SWIFTPLAY", "PRACTICETOOL", "TUTORIAL_MODULE_1"}
+
+    @property
     def enemy_team(self) -> str:
         return "CHAOS" if self.me.team == "ORDER" else "ORDER"
 

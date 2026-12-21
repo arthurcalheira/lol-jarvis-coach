@@ -1,26 +1,35 @@
-"""Rastreador local ultraleve do minimapa a 2 FPS (<2 ms por quadro, <0,5% CPU).
+"""Rastreador local ultraleve do minimapa a 2 FPS (sem GPU, PyTorch, OpenCV ou NumPy).
 
-Resolve o ponto cego entre check-ins sem precisar de GPU, PyTorch, OpenCV ou NumPy:
-1. Usa operações em velocidade C do Pillow (`split`, `ImageChops`) + busca BFS 8-conectada
-   nos pixels vermelhos para detectar anéis vermelhos ocos em qualquer escala de HUD, separando
-   inclusive ganks duplos colados e rejeitando minions sólidos e torres.
-2. Compara o interior circular (12x12 RGB) via Correlação Cruzada Normalizada (NCC) apenas
-   contra os 5 campeões inimigos vivos da partida atual (ícones oficiais do Data Dragon).
-3. Exige confirmação temporal (>= 2 quadros consecutivos) para eliminar ruído/pings.
-4. Classifica a zona exata de Summoner's Rift e gera alertas táticos imediatos para o Mid!
+1. Operações em C do Pillow (`split`, `ImageChops`) + BFS nos pixels vermelhos acham os anéis dos
+   inimigos. Quando o anel está grudado em minions ou em outro campeão, procura o círculo do
+   tamanho conhecido DENTRO da mancha, em vez de confiar na caixa inteira.
+2. Compara o miolo do anel (12x12 RGB, correlação normalizada) só com os inimigos vivos, e exige
+   folga sobre o segundo colocado: ping vermelho e efeito de teleporte não podem virar campeão.
+3. Guarda o caminho recente de cada campeão. "Vindo para o Mid" só é dito quando a distância até o
+   Mid diminuiu de verdade em vários quadros; estar no rio não basta.
+4. Limita os alertas no total (não por campeão) e só fala deles na fase de rotas.
 """
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
+from operator import itemgetter, mul
+from typing import Callable
 
 from PIL import Image, ImageChops
 
-from .live_api import GameSnapshot
+from .live_api import GameSnapshot, PlayerInfo
 
 GRID_SIZE = 96
 PATCH_SIZE = 12
+BASE_RADIUS = 0.33
+SIDE_LANE_WIDTH = 0.12
+
+# Segmento da lane do Mid entre as torres externas (coordenadas normalizadas do minimapa)
+_MID_A = (0.36, 0.64)
+_MID_B = (0.64, 0.36)
 
 
 def _build_circle_mask(size: int = PATCH_SIZE) -> tuple[tuple[int, int], ...]:
@@ -36,36 +45,38 @@ def _build_circle_mask(size: int = PATCH_SIZE) -> tuple[tuple[int, int], ...]:
 
 
 _CIRCLE_COORDS = _build_circle_mask(PATCH_SIZE)
+_CIRCLE_BYTES = itemgetter(*((y * PATCH_SIZE + x) * 3 + c for x, y in _CIRCLE_COORDS for c in range(3)))
+
+
+def _dot_fallback(v1: tuple[float, ...], v2: tuple[float, ...]) -> float:
+    return sum(map(mul, v1, v2))
+
+
+# math.sumprod (Python 3.12+) faz a conta inteira em C; no 3.11 usa a versão com map.
+_dot: Callable[[tuple[float, ...], tuple[float, ...]], float] = getattr(math, "sumprod", _dot_fallback)
+
+
+def normalize_vector(vals: tuple[int, ...]) -> tuple[float, ...] | None:
+    """Média zero e norma 1 (None se a região é praticamente lisa)."""
+    mean = sum(vals) / len(vals)
+    centered = [v - mean for v in vals]
+    norm = math.sqrt(_dot(centered, centered))  # type: ignore[arg-type]
+    if norm < 1e-3:
+        return None
+    inv = 1.0 / norm
+    return tuple([v * inv for v in centered])
 
 
 def extract_portrait_vector(img: Image.Image) -> tuple[float, ...] | None:
     """Extrai vetor RGB normalizado (média zero, norma unitária) do interior circular 12x12."""
-    resized = img.convert("RGB").resize((PATCH_SIZE, PATCH_SIZE), Image.Resampling.BILINEAR)
-    px = resized.load()
-    if px is None:
-        return None
-    vals: list[float] = []
-    for x, y in _CIRCLE_COORDS:
-        r, g, b = px[x, y]
-        vals.append(float(r))
-        vals.append(float(g))
-        vals.append(float(b))
-
-    n = len(vals)
-    if n == 0:
-        return None
-    mean = sum(vals) / n
-    centered = [v - mean for v in vals]
-    norm = math.sqrt(sum(v * v for v in centered))
-    if norm < 1e-3:
-        return None
-    inv = 1.0 / norm
-    return tuple(v * inv for v in centered)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    small = rgb.resize((PATCH_SIZE, PATCH_SIZE), Image.Resampling.BILINEAR)
+    return normalize_vector(_CIRCLE_BYTES(small.tobytes()))
 
 
 def cosine_ncc(v1: tuple[float, ...], v2: tuple[float, ...]) -> float:
     """Produto interno de dois vetores já normalizados em [-1, 1]."""
-    return sum(a * b for a, b in zip(v1, v2))
+    return _dot(v1, v2)
 
 
 def classify_sr_zone(nx: float, ny: float, my_team: str = "ORDER") -> str:
@@ -73,20 +84,21 @@ def classify_sr_zone(nx: float, ny: float, my_team: str = "ORDER") -> str:
     nx = max(0.0, min(1.0, nx))
     ny = max(0.0, min(1.0, ny))
 
-    # Bases (canto inferior esquerdo = ORDER/Azul, canto superior direito = CHAOS/Vermelho)
-    if nx <= 0.18 and ny >= 0.82:
+    # Bases (canto inferior esquerdo = ORDER/Azul, canto superior direito = CHAOS/Vermelho).
+    # São um arco: vão até as torres dos inibidores, não só o cantinho.
+    if math.hypot(nx, 1.0 - ny) <= BASE_RADIUS:
         return "BASE_ALIADA" if my_team == "ORDER" else "BASE_INIMIGA"
-    if nx >= 0.82 and ny <= 0.18:
+    if math.hypot(1.0 - nx, ny) <= BASE_RADIUS:
         return "BASE_INIMIGA" if my_team == "ORDER" else "BASE_ALIADA"
 
-    # Faixas laterais externas
-    if ny <= 0.18 or nx <= 0.18:
+    # Faixas laterais externas (estreitas: o Gromp fica logo ao lado e não é lane)
+    if nx <= SIDE_LANE_WIDTH or ny <= SIDE_LANE_WIDTH or nx + ny <= 0.34:
         return "TOP_LANE"
-    if ny >= 0.82 or nx >= 0.82:
+    if nx >= 1.0 - SIDE_LANE_WIDTH or ny >= 1.0 - SIDE_LANE_WIDTH or nx + ny >= 1.66:
         return "BOT_LANE"
 
     # Faixa central do Mid (anti-diagonal nx + ny ≈ 1.0)
-    if abs((nx + ny) - 1.0) <= 0.11 and 0.25 <= nx <= 0.75:
+    if abs((nx + ny) - 1.0) <= 0.09:
         return "MID_LANE"
 
     # Rio (diagonal principal nx ≈ ny)
@@ -95,15 +107,7 @@ def classify_sr_zone(nx: float, ny: float, my_team: str = "ORDER") -> str:
             return "RIO_SUPERIOR"
         return "RIO_INFERIOR"
 
-    # Quadrantes da selva: (nx + ny < 1) = metade azul (baixo/esquerda? não: x pequeno e y pequeno = topo-esquerda!)
-    # Em coordenadas de imagem (0,0 = topo-esquerda, 1,1 = baixo-direita):
-    # - Top-esquerda (nx pequeno, ny pequeno) = Top Lane
-    # - Baixo-esquerda (nx pequeno, ny grande) = Base Azul (ORDER)
-    # - Top-direita (nx grande, ny pequeno) = Base Vermelha (CHAOS)
-    # - Baixo-direita (nx grande, ny grande) = Bot Lane
-    # Portanto:
-    # - Metade Azul (ORDER): nx < ny  (triângulo inferior-esquerdo)
-    # - Metade Vermelha (CHAOS): nx > ny (triângulo superior-direito)
+    # Selva: a metade azul (ORDER) é a de baixo/esquerda (nx < ny) em coordenadas de imagem.
     in_order_half = nx < ny
     is_ally_jungle = in_order_half if my_team == "ORDER" else (not in_order_half)
     # Metade superior do mapa vs inferior (separada pela linha do Mid nx + ny = 1)
@@ -129,14 +133,36 @@ ZONE_LABELS_PT: dict[str, str] = {
 }
 
 
+# Com preposição, para a frase sair em português correto ("visto na sua selva superior").
+ZONE_AT_PT: dict[str, str] = {
+    "TOP_LANE": "no Top",
+    "MID_LANE": "no Mid",
+    "BOT_LANE": "no Bot",
+    "RIO_SUPERIOR": "no rio de cima",
+    "RIO_INFERIOR": "no rio de baixo",
+    "SELVA_TOP_ALIADA": "na sua selva de cima",
+    "SELVA_BOT_ALIADA": "na sua selva de baixo",
+    "SELVA_TOP_INIMIGA": "na selva de cima deles",
+    "SELVA_BOT_INIMIGA": "na selva de baixo deles",
+    "BASE_ALIADA": "na sua base",
+    "BASE_INIMIGA": "na base deles",
+}
+
+
+def distance_to_mid(nx: float, ny: float) -> float:
+    """Distância até a lane do Mid (segmento entre as torres externas)."""
+    ax, ay = _MID_A
+    dx, dy = _MID_B[0] - ax, _MID_B[1] - ay
+    t = max(0.0, min(1.0, ((nx - ax) * dx + (ny - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(nx - (ax + t * dx), ny - (ay + t * dy))
+
+
 @dataclass(frozen=True)
 class RingCandidate:
     nx: float
     ny: float
     radius_norm: float
     score: int
-    gx: int
-    gy: int
 
 
 @dataclass(frozen=True)
@@ -146,7 +172,7 @@ class MinimapDetection:
     ny: float
     zone: str
     similarity: float
-    ring_score: int
+    radius_norm: float
 
 
 @dataclass(frozen=True)
@@ -154,177 +180,210 @@ class MinimapAlert:
     champion: str
     role: str
     zone: str
-    priority: str  # "alta" ou "normal"
+    priority: str  # "alta" (vindo para o Mid) ou "normal" (informação)
     message: str
     game_time_s: float
 
 
+def _circle_offsets(radius: float) -> tuple[tuple[int, int], ...]:
+    """Pixels da borda de um círculo de raio `radius` (em células da grade)."""
+    reach = int(math.ceil(radius)) + 1
+    return tuple(
+        (x, y)
+        for y in range(-reach, reach + 1)
+        for x in range(-reach, reach + 1)
+        if abs(math.hypot(x, y) - radius) <= 0.5
+    )
+
+
+def _rings_inside_blob(pixels: list[int], radius: float, max_rings: int) -> list[tuple[int, int]]:
+    """Acha círculos de raio conhecido dentro de uma mancha vermelha (votação tipo Hough).
+
+    É o que separa o campeão dos minions encostados nele e dois inimigos colados.
+    """
+    offsets = _circle_offsets(radius)
+    needed = 0.50 * len(offsets)
+    remaining = set(pixels)
+    centers: list[tuple[int, int]] = []
+    while len(centers) < max_rings and len(remaining) >= needed:
+        votes: dict[int, int] = {}
+        for cur in remaining:
+            cy, cx = divmod(cur, GRID_SIZE)
+            for ox, oy in offsets:
+                x, y = cx + ox, cy + oy
+                if 0 <= x < GRID_SIZE and 0 <= y < GRID_SIZE:
+                    key = y * GRID_SIZE + x
+                    votes[key] = votes.get(key, 0) + 1
+        best, count = max(votes.items(), key=itemgetter(1))
+        if count < needed:
+            break
+        cy, cx = divmod(best, GRID_SIZE)
+        centers.append((cx, cy))
+        reach = radius + 1.3
+        remaining = {p for p in remaining if math.hypot(p % GRID_SIZE - cx, p // GRID_SIZE - cy) > reach}
+    return centers
+
+
 def find_enemy_ring_candidates(
     minimap_img: Image.Image,
+    known_radius: float = 0.0,
     min_diam_px: int = 6,
     max_diam_px: int = 24,
     max_candidates: int = 8,
 ) -> list[RingCandidate]:
-    """Localiza anéis vermelhos ocos no minimapa via componentes conectados (~1,5 ms).
+    """Localiza anéis vermelhos ocos no minimapa via componentes conectados.
 
-    Mede automaticamente centro exato e raio real de cada anel vermelho (invariante à escala
-    de HUD do LoL), rejeitando minions sólidos (pequenos) e torres/pontos sólidos (não ocos).
+    `known_radius` (normalizado) é o tamanho de campeão já aprendido nesta partida (0 = ainda não).
     """
     small = minimap_img.convert("RGB").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
     r, g, b = small.split()
 
     # Vermelho puro da borda inimiga: min(R - G, R - B) >= 65
     redness = ImageChops.darker(ImageChops.subtract(r, g), ImageChops.subtract(r, b))
-    red_bin = redness.point(lambda v: 255 if v >= 65 else 0)
-
-    raw = red_bin.tobytes()
+    raw = redness.point(lambda v: 255 if v >= 65 else 0).tobytes()
     w = GRID_SIZE
     visited = bytearray(w * w)
     candidates: list[RingCandidate] = []
+    known_px = known_radius * w
 
-    for idx, val in enumerate(raw):
-        if val == 0 or visited[idx]:
+    start = raw.find(255)
+    while start != -1:
+        if visited[start]:
+            start = raw.find(255, start + 1)
             continue
         # BFS 8-conectado apenas nos pixels vermelhos (~200-500 pixels por minimapa)
-        stack = [idx]
-        visited[idx] = 1
-        area = 0
-        min_x = w
-        max_x = 0
-        min_y = w
-        max_y = 0
-
-        while stack:
-            cur = stack.pop()
-            area += 1
+        visited[start] = 1
+        pixels = [start]
+        for cur in pixels:
             cy, cx = divmod(cur, w)
-            if cx < min_x:
-                min_x = cx
-            if cx > max_x:
-                max_x = cx
-            if cy < min_y:
-                min_y = cy
-            if cy > max_y:
-                max_y = cy
-
-            y0 = max(0, cy - 1)
-            y1 = min(w - 1, cy + 1)
-            x0 = max(0, cx - 1)
-            x1 = min(w - 1, cx + 1)
-            for ny in range(y0, y1 + 1):
+            for ny in range(max(0, cy - 1), min(w, cy + 2)):
                 row = ny * w
-                for nx in range(x0, x1 + 1):
-                    nidx = row + nx
+                for nidx in range(row + max(0, cx - 1), row + min(w, cx + 2)):
                     if raw[nidx] and not visited[nidx]:
                         visited[nidx] = 1
-                        stack.append(nidx)
+                        pixels.append(nidx)
+        start = raw.find(255, start + 1)
 
-        bw = max_x - min_x + 1
-        bh = max_y - min_y + 1
+        xs = [p % w for p in pixels]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(pixels) // w, max(pixels) // w
+        bw, bh = max_x - min_x + 1, max_y - min_y + 1
         if bw < min_diam_px or bh < min_diam_px:
             continue
 
-        # Caso especial: 2 inimigos colados (gank duplo Jungle + Suporte) formam um blob alongado!
-        aspect = bw / float(bh)
-        if bw > max_diam_px or bh > max_diam_px or not (0.70 <= aspect <= 1.43):
-            if (
-                min_diam_px <= min(bw, bh) <= max_diam_px
-                and max_diam_px * 0.5 <= max(bw, bh) <= max_diam_px * 2.0
-                and (1.45 <= aspect <= 2.45 or 0.41 <= aspect <= 0.69)
-            ):
-                # Divide em 2 centros ao longo do eixo maior para detectar ambos os inimigos!
-                if bw > bh:
-                    r_norm = (bh * 0.5) / GRID_SIZE
-                    sub_centers = [
-                        ((min_x + bh * 0.5), (min_y + max_y + 1) * 0.5),
-                        ((max_x + 1 - bh * 0.5), (min_y + max_y + 1) * 0.5),
-                    ]
-                else:
-                    r_norm = (bw * 0.5) / GRID_SIZE
-                    sub_centers = [
-                        ((min_x + max_x + 1) * 0.5, (min_y + bw * 0.5)),
-                        ((min_x + max_x + 1) * 0.5, (max_y + 1 - bw * 0.5)),
-                    ]
-                for scx, scy in sub_centers:
-                    candidates.append(
-                        RingCandidate(
-                            nx=scx / GRID_SIZE,
-                            ny=scy / GRID_SIZE,
-                            radius_norm=r_norm,
-                            score=65,
-                            gx=int(scx),
-                            gy=int(scy),
-                        )
+        looks_round = max(bw, bh) <= max_diam_px and 0.75 <= bw / bh <= 1.34
+        right_size = known_px <= 0 or abs((bw + bh) * 0.25 - known_px) <= max(1.0, known_px * 0.22)
+        if looks_round and right_size:
+            if _is_hollow(raw, len(pixels), min_x, max_x, min_y, max_y):
+                candidates.append(
+                    RingCandidate(
+                        nx=(min_x + max_x + 1) * 0.5 / w,
+                        ny=(min_y + max_y + 1) * 0.5 / w,
+                        radius_norm=(bw + bh) * 0.25 / w,
+                        score=min(100, len(pixels) * 2),
                     )
+                )
             continue
 
-        # Deve ter pixels não-vermelhos no miolo (rejeita torres/pontos 100% vermelhos,
-        # mas aceita campeões com detalhes vermelhos no rosto como Lee Sin, Zed e Katarina)
-        fill_ratio = area / float(bw * bh)
-        if fill_ratio < 0.12 or fill_ratio > 0.86:
-            continue
-
-        cx_f = (min_x + max_x + 1) * 0.5
-        cy_f = (min_y + max_y + 1) * 0.5
-        icx = int(cx_f)
-        icy = int(cy_f)
-
-        # Mede fração vermelha no miolo interno (50% central da bounding box)
-        ix0 = min_x + max(1, bw // 4)
-        ix1 = max_x - max(1, bw // 4)
-        iy0 = min_y + max(1, bh // 4)
-        iy1 = max_y - max(1, bh // 4)
-        inner_total = 0
-        inner_red = 0
-        for ry in range(iy0, iy1 + 1):
-            row = ry * w
-            for rx in range(ix0, ix1 + 1):
-                inner_total += 1
-                if raw[row + rx]:
-                    inner_red += 1
-        inner_red_frac = (inner_red / inner_total) if inner_total > 0 else 1.0
-        if inner_red_frac > 0.72:
-            continue
-
-        ring_score = int((1.0 - inner_red_frac) * min(100, area * 2))
-        radius_norm = ((bw + bh) * 0.25) / GRID_SIZE
-        candidates.append(
-            RingCandidate(
-                nx=cx_f / GRID_SIZE,
-                ny=cy_f / GRID_SIZE,
-                radius_norm=radius_norm,
-                score=ring_score,
-                gx=icx,
-                gy=icy,
-            )
-        )
+        # Mancha irregular: minions grudados no anel, inimigos sobrepostos, aliado por cima...
+        # Sem tamanho aprendido ainda, o lado menor da mancha é o melhor palpite.
+        radius = known_px if known_px > 0 else min(bw, bh) * 0.5
+        if radius <= max_diam_px * 0.5:
+            for cx, cy in _rings_inside_blob(pixels, radius - 0.5, max_rings=5):
+                candidates.append(
+                    RingCandidate(nx=(cx + 0.5) / w, ny=(cy + 0.5) / w, radius_norm=radius / w, score=60)
+                )
 
     candidates.sort(key=lambda c: c.score, reverse=True)
     return candidates[:max_candidates]
 
 
+def _is_hollow(raw: bytes, area: int, min_x: int, max_x: int, min_y: int, max_y: int) -> bool:
+    """Anel tem miolo não vermelho (rejeita torres/pontos cheios, aceita rosto com detalhe vermelho)."""
+    bw, bh = max_x - min_x + 1, max_y - min_y + 1
+    if not 0.12 <= area / float(bw * bh) <= 0.86:
+        return False
+    mx, my = max(1, bw // 4), max(1, bh // 4)
+    rows = [raw[y * GRID_SIZE + min_x + mx : y * GRID_SIZE + max_x - mx + 1] for y in range(min_y + my, max_y - my + 1)]
+    total = sum(map(len, rows))
+    return total > 0 and sum(row.count(255) for row in rows) / total <= 0.72
+
+
+class _Track:
+    """Caminho recente de um campeão no minimapa."""
+
+    __slots__ = ("points", "streak", "confirmed")
+
+    def __init__(self) -> None:
+        self.points: deque[tuple[float, float, float]] = deque(maxlen=60)  # (t, nx, ny)
+        self.streak = 0
+        self.confirmed = False
+
+    def add(self, now_s: float, nx: float, ny: float, strong: bool, confirm_frames: int) -> None:
+        if self.points:
+            t0, x0, y0 = self.points[-1]
+            dt = now_s - t0
+            # Andar cobre ~0,03 do mapa por segundo. Salto maior é teleporte, recall ou leitura
+            # errada: recomeça o caminho e precisa ser confirmado de novo.
+            if dt > MAX_GAP_S or math.hypot(nx - x0, ny - y0) > 0.05 + 0.06 * max(0.0, dt):
+                self.points.clear()
+                self.streak = 0
+                self.confirmed = False
+        self.points.append((now_s, nx, ny))
+        self.streak += 1
+        if self.streak >= (confirm_frames if strong else confirm_frames + 1):
+            self.confirmed = True
+
+    def mid_progress(self, now_s: float, window_s: float = 3.2) -> tuple[float, float, float]:
+        """(quanto se aproximou do Mid, duração observada, distância atual). Negativo = se afastando."""
+        recent = [p for p in self.points if now_s - p[0] <= window_s]
+        if len(recent) < 3:
+            return 0.0, 0.0, 1.0
+        dists = [distance_to_mid(x, y) for _, x, y in recent]
+        half = len(dists) // 2
+        net = dists[0] - dists[-1]
+        # A segunda metade do caminho também precisa ir na mesma direção (não pode ter dado meia-volta).
+        if net > 0 and dists[half] - dists[-1] <= 0:
+            net = 0.0
+        return net, recent[-1][0] - recent[0][0], dists[-1]
+
+
+MAX_GAP_S = 1.6  # some por até ~3 quadros (sobreposição, piscada) sem perder o caminho
+VISIBLE_NOW_S = 1.6
+
+
 class MinimapTracker:
-    """Rastreia os 5 campeões inimigos no minimapa com confirmação temporal e alertas Mid."""
+    """Rastreia os 5 campeões inimigos no minimapa com direção de movimento e alertas para o Mid."""
 
     def __init__(
         self,
-        similarity_threshold: float = 0.42,
+        similarity_threshold: float = 0.62,
+        similarity_margin: float = 0.08,
         confirm_frames: int = 2,
-        alert_cooldown_s: float = 35.0,
+        urgent_gap_s: float = 14.0,
+        info_gap_s: float = 45.0,
+        champion_cooldown_s: float = 30.0,
+        info_cooldown_s: float = 75.0,
     ) -> None:
         self.similarity_threshold = similarity_threshold
+        self.similarity_margin = similarity_margin
         self.confirm_frames = confirm_frames
-        self.alert_cooldown_s = alert_cooldown_s
+        self.urgent_gap_s = urgent_gap_s
+        self.info_gap_s = info_gap_s
+        self.champion_cooldown_s = champion_cooldown_s
+        self.info_cooldown_s = info_cooldown_s
         self._templates: dict[str, tuple[float, ...]] = {}
         self.reset()
 
     def reset(self) -> None:
-        self._templates.clear()
-        self._pending_streaks: dict[str, tuple[int, float, float]] = {}  # champ -> (frames, nx, ny)
-        self._static_spot_counts: dict[tuple[int, int], int] = {}  # (gx_bin, gy_bin) -> consecutive frames
-        self._last_seen: dict[str, tuple[str, float, float, float]] = {}  # champ -> (zone, nx, ny, game_time_s)
-        self._last_alert_time: dict[str, float] = {}
-        self._last_alert_zone: dict[str, str] = {}
+        self._templates = {}
+        self._tracks: dict[str, _Track] = {}
+        self._radii: deque[float] = deque(maxlen=25)
+        self._last_seen: dict[str, tuple[str, float]] = {}  # champ -> (zone, t)
+        self._last_alert_t = -999.0
+        self._champ_alert_t: dict[tuple[str, str], float] = {}
+        self._last_t = -1.0
+        self.confirmed_now: list[MinimapDetection] = []
 
     def register_enemy_icon(self, champion: str, icon_img: Image.Image) -> bool:
         """Registra o template normalizado de um campeão inimigo da partida atual."""
@@ -338,6 +397,13 @@ class MinimapTracker:
     def registered_champions(self) -> set[str]:
         return set(self._templates.keys())
 
+    @property
+    def known_radius(self) -> float:
+        """Raio típico do ícone de campeão nesta partida (0 enquanto não há leituras boas)."""
+        if len(self._radii) < 4:
+            return 0.0
+        return sorted(self._radii)[len(self._radii) // 2]
+
     def detect_frame(
         self,
         minimap_img: Image.Image,
@@ -345,77 +411,26 @@ class MinimapTracker:
         my_team: str = "ORDER",
     ) -> list[MinimapDetection]:
         """Executa detecção invariante à escala de 1 quadro do minimapa."""
-        if not self._templates or not alive_enemies:
+        templates = {c: v for c, v in self._templates.items() if c in alive_enemies}
+        if not templates:
             return []
-
-        candidates = find_enemy_ring_candidates(minimap_img)
-        if not candidates:
-            return []
-
         rgb = minimap_img.convert("RGB")
-        mw, mh = rgb.size
-        min_dim = min(mw, mh)
-
-        pairs: list[tuple[float, RingCandidate, str]] = []
-        active_templates = {c: v for c, v in self._templates.items() if c in alive_enemies}
-        if not active_templates:
-            return []
-
-        for cand in candidates:
-            cx = int(round(cand.nx * mw))
-            cy = int(round(cand.ny * mh))
-            r_px = cand.radius_norm * min_dim
-            # Recorta o interior do retrato usando o raio exato medido no próprio anel
-            # (0.60 exclui bordas proporcionalmente mais grossas em escalas pequenas de minimapa 720p)
-            crop_radii = tuple(sorted({max(3, int(round(r_px * f))) for f in (0.60, 0.72, 0.82)}))
-
-            best_per_champ: dict[str, float] = {}
-
-            def _eval_center(px_x: int, px_y: int) -> float:
-                top_sim = -1.0
-                for crop_half in crop_radii:
-                    box = (
-                        max(0, px_x - crop_half),
-                        max(0, px_y - crop_half),
-                        min(mw, px_x + crop_half),
-                        min(mh, px_y + crop_half),
-                    )
-                    if box[2] - box[0] < 4 or box[3] - box[1] < 4:
-                        continue
-                    vec = extract_portrait_vector(rgb.crop(box))
-                    if vec is None:
-                        continue
-                    for champ, tmpl in active_templates.items():
-                        sim = cosine_ncc(vec, tmpl)
-                        if sim > top_sim:
-                            top_sim = sim
-                        if sim >= self.similarity_threshold and sim > best_per_champ.get(champ, -1.0):
-                            best_per_champ[champ] = sim
-                return top_sim
-
-            center_sim = _eval_center(cx, cy)
-            # Se a quantização da grade 96x96 deslocou o centro em ~1px (comum em escalas pequenas de HUD 720p),
-            # testa micro-ajustes de ±1px ao redor do centro para recuperar alinhamento exato do retrato.
-            if center_sim < 0.68:
-                step = 1 if r_px <= 10.0 else 2
-                for dx, dy in ((-step, 0), (step, 0), (0, -step), (0, step), (-step, -step), (step, step), (-step, step), (step, -step)):
-                    if _eval_center(cx + dx, cy + dy) >= 0.82:
-                        break
-            for champ, best_sim in best_per_champ.items():
-                pairs.append((best_sim, cand, champ))
+        candidates = find_enemy_ring_candidates(rgb, known_radius=self.known_radius)
+        pairs: list[tuple[float, int, str]] = []
+        for idx, cand in enumerate(candidates):
+            pairs.extend((sim, idx, champ) for champ, sim in self._identify(rgb, cand, templates))
 
         # Atribuição gulosa 1-para-1 (cada campeão só existe em 1 lugar ao mesmo tempo)
-        pairs.sort(key=lambda item: item[0], reverse=True)
+        pairs.sort(reverse=True)
         used_champs: set[str] = set()
-        used_cands: set[tuple[int, int]] = set()
+        used_cands: set[int] = set()
         detections: list[MinimapDetection] = []
-
-        for sim, cand, champ in pairs:
-            ckey = (cand.gx, cand.gy)
-            if champ in used_champs or ckey in used_cands:
+        for sim, idx, champ in pairs:
+            if champ in used_champs or idx in used_cands:
                 continue
             used_champs.add(champ)
-            used_cands.add(ckey)
+            used_cands.add(idx)
+            cand = candidates[idx]
             detections.append(
                 MinimapDetection(
                     champion=champ,
@@ -423,140 +438,200 @@ class MinimapTracker:
                     ny=cand.ny,
                     zone=classify_sr_zone(cand.nx, cand.ny, my_team=my_team),
                     similarity=sim,
-                    ring_score=cand.score,
+                    radius_norm=cand.radius_norm,
                 )
             )
         return detections
 
-    def update(self, minimap_img: Image.Image, snap: GameSnapshot) -> list[MinimapAlert]:
-        """Atualiza rastreamento temporal e retorna alertas táticos imediatos para o Mid."""
-        alive_enemies = {e.champion for e in snap.enemies if not e.is_dead}
-        detections = self.detect_frame(minimap_img, alive_enemies=alive_enemies, my_team=snap.me.team)
+    def _identify(
+        self, rgb: Image.Image, cand: RingCandidate, templates: dict[str, tuple[float, ...]]
+    ) -> list[tuple[str, float]]:
+        """Diz qual campeão está no anel, ou lista vazia se não há certeza suficiente."""
+        mw, mh = rgb.size
+        r_px = cand.radius_norm * min(mw, mh)
+        best: dict[str, float] = {}
 
-        # Rastreia pontos 100% imóveis para suprimir artefatos estáticos do HUD/mapa com baixa similaridade
-        active_bins: set[tuple[int, int]] = set()
-        filtered_detections: list[MinimapDetection] = []
-        for det in detections:
-            spot_bin = (int(round(det.nx * GRID_SIZE)), int(round(det.ny * GRID_SIZE)))
-            active_bins.add(spot_bin)
-            count = self._static_spot_counts.get(spot_bin, 0) + 1
-            self._static_spot_counts[spot_bin] = count
-            if count >= 25 and det.similarity < 0.68:
-                continue
-            filtered_detections.append(det)
-        for spot_bin in list(self._static_spot_counts.keys()):
-            if spot_bin not in active_bins:
-                del self._static_spot_counts[spot_bin]
+        def _score(px: float, py: float, half: float) -> float:
+            # `box` com reamostragem direta: recorta e reduz em uma operação só, com precisão de subpixel
+            box = (max(0.0, px - half), max(0.0, py - half), min(float(mw), px + half), min(float(mh), py + half))
+            if box[2] - box[0] < 4 or box[3] - box[1] < 4:
+                return -1.0
+            patch = rgb.resize((PATCH_SIZE, PATCH_SIZE), Image.Resampling.BILINEAR, box=box)
+            vec = normalize_vector(_CIRCLE_BYTES(patch.tobytes()))
+            if vec is None:
+                return -1.0
+            top = -1.0
+            for champ, tmpl in templates.items():
+                sim = _dot(vec, tmpl)
+                if sim > best.get(champ, -1.0):
+                    best[champ] = sim
+                top = max(top, sim)
+            return top
 
-        seen_now = {d.champion: d for d in filtered_detections}
-        # Limpa streaks de quem sumiu neste quadro
-        for champ in list(self._pending_streaks.keys()):
-            if champ not in seen_now:
-                del self._pending_streaks[champ]
+        cx, cy = cand.nx * mw, cand.ny * mh
+        top = max(_score(cx, cy, max(3.0, r_px * f)) for f in (0.64, 0.80))
+        if top < 0.10:
+            return []  # não parece com ninguém: não gasta CPU insistindo
+        if top < 0.80:
+            # A grade de 96 células erra o centro em ~1px: testa em volta, só com o miolo do retrato
+            half = max(3.0, r_px * 0.68)
+            step = max(1.0, r_px * 0.14)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)):
+                if _score(cx + dx * step, cy + dy * step, half) >= 0.84:
+                    break
 
-        alerts: list[MinimapAlert] = []
-        now_s = snap.game_time_s
-        enemy_jungler = snap.enemy_jungler.champion if snap.enemy_jungler else ""
-        enemy_roles = {e.champion: e.position for e in snap.enemies}
+        ranked = sorted(best.items(), key=itemgetter(1), reverse=True)
+        champ, sim = ranked[0]
+        runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
+        if sim < self.similarity_threshold or sim - runner_up < self.similarity_margin:
+            return []
+        return [(champ, sim)]
 
-        for champ, det in seen_now.items():
-            prev = self._pending_streaks.get(champ)
-            if prev is not None and math.hypot(det.nx - prev[1], det.ny - prev[2]) <= 0.12:
-                streak = prev[0] + 1
-            else:
-                streak = 1
-            self._pending_streaks[champ] = (streak, det.nx, det.ny)
-
-            if streak < self.confirm_frames:
-                continue
-
-            self._last_seen[champ] = (det.zone, det.nx, det.ny, now_s)
-
-            # Gera alertas táticos apenas para ameaças relevantes ao Mid (sem spam!)
-            role = enemy_roles.get(champ, "")
-            is_jg = champ == enemy_jungler or role == "JUNGLE"
-            last_t = self._last_alert_time.get(champ, -999.0)
-            last_z = self._last_alert_zone.get(champ, "")
-            if (now_s - last_t) < self.alert_cooldown_s and last_z == det.zone:
-                continue
-            if (now_s - last_t) < 14.0:
-                continue
-
-            alert = self._build_tactical_alert(champ, role, is_jg, det.zone, now_s)
-            if alert is not None:
-                self._last_alert_time[champ] = now_s
-                self._last_alert_zone[champ] = det.zone
-                alerts.append(alert)
-
-        return alerts
-
-    def _build_tactical_alert(
+    def update(
         self,
-        champ: str,
-        role: str,
-        is_jg: bool,
-        zone: str,
-        now_s: float,
+        minimap_img: Image.Image,
+        snap: GameSnapshot,
+        now_s: float | None = None,
+        can_alert: Callable[[str], bool] = lambda _priority: True,
+    ) -> list[MinimapAlert]:
+        """Atualiza os caminhos e devolve no máximo um alerta.
+
+        `now_s` é o relógio do jogo NESTE quadro. O snapshot só muda a cada ~1,5s, então usar o
+        tempo dele faria vários quadros parecerem simultâneos e estragaria a medida de velocidade.
+        `can_alert(prioridade)` diz se dá para falar agora; se não der, nenhum intervalo é gasto.
+        """
+        now_s = max(self._last_t, snap.game_time_s if now_s is None else now_s)
+        self._last_t = now_s
+        for enemy in snap.enemies:
+            if enemy.is_dead:
+                self._tracks.pop(enemy.champion, None)
+                self._last_seen.pop(enemy.champion, None)
+
+        alive = {e.champion for e in snap.enemies if not e.is_dead}
+        self.confirmed_now = []
+        for det in self.detect_frame(minimap_img, alive_enemies=alive, my_team=snap.me.team):
+            if det.similarity >= 0.75:
+                self._radii.append(det.radius_norm)
+            track = self._tracks.setdefault(det.champion, _Track())
+            track.add(now_s, det.nx, det.ny, det.similarity >= 0.75, self.confirm_frames)
+            if track.confirmed:
+                self._last_seen[det.champion] = (det.zone, now_s)
+                self.confirmed_now.append(det)
+
+        alert = self._next_alert(snap, now_s, can_alert)
+        return [alert] if alert is not None else []
+
+    # ------------------------------------------------------------------
+    # Alertas
+    # ------------------------------------------------------------------
+    def _next_alert(
+        self, snap: GameSnapshot, now_s: float, can_alert: Callable[[str], bool]
     ) -> MinimapAlert | None:
-        if is_jg:
-            if zone in {"RIO_SUPERIOR", "SELVA_TOP_ALIADA"}:
-                return MinimapAlert(
-                    champion=champ,
-                    role="JUNGLE",
-                    zone=zone,
-                    priority="alta",
-                    message=f"Atenção: {champ} apareceu no {ZONE_LABELS_PT[zone]}. Joga colado no lado de baixo da lane.",
-                    game_time_s=now_s,
-                )
-            if zone in {"RIO_INFERIOR", "SELVA_BOT_ALIADA"}:
-                return MinimapAlert(
-                    champion=champ,
-                    role="JUNGLE",
-                    zone=zone,
-                    priority="alta",
-                    message=f"Atenção: {champ} apareceu no {ZONE_LABELS_PT[zone]}. Joga colado no lado de cima da lane.",
-                    game_time_s=now_s,
-                )
-            if zone == "TOP_LANE":
-                return MinimapAlert(
-                    champion=champ,
-                    role="JUNGLE",
-                    zone=zone,
-                    priority="normal",
-                    message=f"{champ} apareceu no Top. Mid livre para pressionar.",
-                    game_time_s=now_s,
-                )
-            if zone == "BOT_LANE":
-                return MinimapAlert(
-                    champion=champ,
-                    role="JUNGLE",
-                    zone=zone,
-                    priority="normal",
-                    message=f"{champ} apareceu no Bot. Mid livre para pressionar.",
-                    game_time_s=now_s,
-                )
+        # Fora da fase de rotas (ou fora do Mid) "vindo para o Mid" não quer dizer nada para o jogador.
+        if snap.phase != "early_lane" or not snap.is_summoners_rift or snap.me.is_dead:
+            return None
+        if snap.me.position not in {"MID", ""}:
             return None
 
-        # Roam de suporte ou side laner entrando nos rios rumo ao Mid
-        if role in {"SUP", "TOP", "ADC"} and zone in {"RIO_SUPERIOR", "RIO_INFERIOR"}:
-            lado_seguro = "baixo" if zone == "RIO_SUPERIOR" else "cima"
-            return MinimapAlert(
-                champion=champ,
-                role=role,
-                zone=zone,
-                priority="alta",
-                message=f"Cuidado, {champ} subindo pelo {ZONE_LABELS_PT[zone]}. Encosta pro lado de {lado_seguro}.",
-                game_time_s=now_s,
-            )
+        players = {e.champion: e for e in snap.enemies}
+        jungler = snap.enemy_jungler.champion if snap.enemy_jungler else ""
+        opponent = snap.lane_opponent.champion if snap.lane_opponent else ""
+
+        coming: list[tuple[float, MinimapDetection]] = []
+        for det in self.confirmed_now:
+            if det.champion == opponent or det.zone == "MID_LANE":
+                continue
+            net, span, dist = self._tracks[det.champion].mid_progress(now_s)
+            is_jg = det.champion == jungler
+            min_net, max_dist = (0.026, 0.28) if is_jg else (0.045, 0.24)
+            if span >= 0.9 and net >= min_net and net / span >= 0.012 and dist <= max_dist:
+                coming.append((dist, det))
+        if coming:
+            return self._coming_alert(sorted(coming, key=itemgetter(0)), players, now_s, can_alert)
+
+        for det in self.confirmed_now:
+            if det.champion == jungler:
+                return self._jungler_info(det, snap.lane_opponent, now_s, can_alert)
         return None
 
+    def _coming_alert(
+        self,
+        coming: list[tuple[float, MinimapDetection]],
+        players: dict[str, PlayerInfo],
+        now_s: float,
+        can_alert: Callable[[str], bool],
+    ) -> MinimapAlert | None:
+        first = coming[0][1]
+        if now_s - self._last_alert_t < self.urgent_gap_s:
+            return None
+        if now_s - self._champ_alert_t.get((first.champion, "alta"), -999.0) < self.champion_cooldown_s:
+            return None
+        if not can_alert("alta"):
+            return None
+        names = " e ".join(det.champion for _, det in coming[:2])
+        verb = "vindo" if len(coming) == 1 else "vindo juntos"
+        from_top = first.nx + first.ny < 1.0
+        self._last_alert_t = now_s
+        for _, det in coming:
+            self._champ_alert_t[(det.champion, "alta")] = now_s
+        return MinimapAlert(
+            champion=first.champion,
+            role=players[first.champion].position,
+            zone=first.zone,
+            priority="alta",
+            message=(
+                f"{names} {verb} pro Mid pelo lado de {'cima' if from_top else 'baixo'}. "
+                f"Recua e joga pro lado de {'baixo' if from_top else 'cima'}."
+            ),
+            game_time_s=now_s,
+        )
+
+    def _jungler_info(
+        self,
+        det: MinimapDetection,
+        opponent: PlayerInfo | None,
+        now_s: float,
+        can_alert: Callable[[str], bool],
+    ) -> MinimapAlert | None:
+        """Informação (sem urgência) de onde o jungler está, sem prometer o que não dá para ver."""
+        if det.zone not in {"TOP_LANE", "BOT_LANE", "SELVA_TOP_ALIADA", "SELVA_BOT_ALIADA"}:
+            return None
+        if now_s - self._last_alert_t < self.info_gap_s:
+            return None
+        if now_s - self._champ_alert_t.get((det.champion, "normal"), -999.0) < self.info_cooldown_s:
+            return None
+        if not can_alert("normal"):
+            return None
+        where = ZONE_AT_PT[det.zone]
+        if det.zone in {"TOP_LANE", "BOT_LANE"}:
+            # "Mid livre" só com o oponente morto, que é um fato da API. Não ver ninguém não prova nada.
+            if opponent is not None and opponent.is_dead:
+                message = f"{det.champion} {where} e {opponent.champion} morto. Mid livre, empurra a wave."
+            else:
+                message = f"{det.champion} {where} agora. Longe de você por enquanto."
+        else:
+            message = f"{det.champion} {where}. Cuidado com esse lado."
+        self._last_alert_t = now_s
+        self._champ_alert_t[(det.champion, "normal")] = now_s
+        return MinimapAlert(
+            champion=det.champion, role="JUNGLE", zone=det.zone, priority="normal", message=message, game_time_s=now_s
+        )
+
     def format_map_memory(self, now_s: float, max_age_s: float = 90.0) -> str:
-        """Resumo das últimas aparições no minimapa para enriquecer os prompts da IA."""
+        """Últimas aparições no minimapa (com direção, quando há) para enriquecer os prompts da IA."""
         items: list[str] = []
-        for champ, (zone, _nx, _ny, seen_t) in sorted(self._last_seen.items(), key=lambda kv: kv[1][3], reverse=True):
-            age = int(max(0.0, now_s - seen_t))
-            if age <= max_age_s:
-                items.append(f"{champ}: {ZONE_LABELS_PT.get(zone, zone)} (há {age}s)")
+        for champ, (zone, seen_t) in sorted(list(self._last_seen.items()), key=lambda kv: kv[1][1], reverse=True):
+            age = max(0.0, now_s - seen_t)
+            if age > max_age_s:
+                continue
+            label = ZONE_LABELS_PT.get(zone, zone)
+            if age > VISIBLE_NOW_S + 1.0:
+                items.append(f"{champ}: {label} (visto há {int(age)}s)")
+                continue
+            track = self._tracks.get(champ)
+            net, span, _ = track.mid_progress(now_s) if track is not None else (0.0, 0.0, 1.0)
+            moving = "" if span < 0.9 or abs(net) < 0.026 else (", indo pro Mid" if net > 0 else ", se afastando do Mid")
+            items.append(f"{champ}: {label} (visível agora{moving})")
         if not items:
             return ""
-        return "Minimapa local (últimas aparições): " + " | ".join(items[:5])
+        return "Minimapa local (últimas aparições; quem não está aqui não foi visto): " + " | ".join(items[:5])

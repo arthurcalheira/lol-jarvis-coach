@@ -5,22 +5,27 @@ Otimizada para PCs fracos (sem GPU dedicada, Windows 11, 720p):
   de vida bem nítidos na leitura de wave (puxar vs freezar).
 - Suporta captura de 2 quadros com ~2,2s de intervalo (`capture_wave_pair`) para a IA enxergar
   a direção real do movimento da wave (avançando vs voltando).
-- Suporta `capture_minimap_image()` recortando só o quadradinho do minimapa (~1 ms no mss)
-  para o rastreador local de ganks a 2 FPS.
+- `capture_minimap_image()` copia só o quadradinho do minimapa para o rastreador local a 2 FPS.
+- Janela/sem borda usa GDI (`mss`). Em Tela Cheia exclusiva o GDI só enxerga preto, então entra a
+  Desktop Duplication do Windows (`dxgi_capture`), carregada apenas nesse caso.
+- Toda captura passa por UMA thread: cada objeto do `mss` segura uma imagem inteira na memória, e
+  criar um por análise esgotava a RAM de PCs com 4 GB ao longo da partida.
 """
 
 from __future__ import annotations
 
 import io
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops, ImageStat
 
-from .window_focus import get_lol_window_rect
+from .dxgi_capture import DxgiGrabber
+from .minimap_calibration import SEARCH_RATIO, MinimapBox
+from .window_focus import get_lol_window_rect, is_exclusive_fullscreen
 
 
 @dataclass(frozen=True)
@@ -54,17 +59,18 @@ def encode_lane_jpeg(img: Image.Image, max_width: int = 1280, quality: int = 76)
     return buf.getvalue()
 
 
-def crop_minimap_image(img: Image.Image, minimap_side: str = "right", minimap_ratio: float = 0.22) -> Image.Image:
+def looks_black(img: Image.Image) -> bool:
+    """True se a captura veio toda preta (sinal de tela cheia que o método não enxerga)."""
+    sample = img.resize((32, 18), Image.Resampling.NEAREST).convert("L")
+    return int(sample.getextrema()[1]) <= 6
+
+
+def crop_minimap_image(
+    img: Image.Image, minimap_side: str = "right", minimap_ratio: float = 0.22, margin: float = 0.0
+) -> Image.Image:
     """Recorta o quadrado do minimapa no canto inferior direito ou esquerdo."""
-    rgb = img.convert("RGB")
-    src_w, src_h = rgb.size
-    side_px = max(64, min(src_w, src_h, int(src_h * minimap_ratio)))
-    top = max(0, src_h - side_px)
-    if minimap_side == "left":
-        left, right = 0, side_px
-    else:
-        left, right = max(0, src_w - side_px), src_w
-    return rgb.crop((left, top, right, src_h))
+    left, top, size = MinimapBox(minimap_ratio, margin, minimap_side).pixels(*img.size)
+    return img.convert("RGB").crop((left, top, left + size, top + size))
 
 
 def crop_and_encode(
@@ -77,6 +83,7 @@ def crop_and_encode(
     minimap_quality: int = 82,
     prev_img: Image.Image | None = None,
     frame_gap_s: float = 0.0,
+    minimap_margin: float = 0.0,
 ) -> ScreenCapture:
     """Recorta o minimapa e compacta a lane em 720p nítido (+ quadro anterior opcional)."""
     rgb = img.convert("RGB")
@@ -84,7 +91,7 @@ def crop_and_encode(
 
     lane_bytes = encode_lane_jpeg(rgb, max_width=lane_max_width, quality=lane_quality)
 
-    minimap_crop = crop_minimap_image(rgb, minimap_side=minimap_side, minimap_ratio=minimap_ratio)
+    minimap_crop = crop_minimap_image(rgb, minimap_side, minimap_ratio, minimap_margin)
     if minimap_crop.size != (minimap_output_size, minimap_output_size):
         minimap_crop = minimap_crop.resize(
             (minimap_output_size, minimap_output_size),
@@ -132,45 +139,17 @@ def select_target_region(
 
     if not monitors:
         return None
-    if len(monitors) == 1:
-        m = monitors[0]
-        return {
-            "left": int(m["left"]),
-            "top": int(m["top"]),
-            "width": int(m["width"]),
-            "height": int(m["height"]),
-        }
-
-    singles = monitors[1:]
+    singles = monitors[1:] or monitors
     if monitor_index <= 1:
-        for m in singles:
-            if int(m.get("left", -1)) == 0 and int(m.get("top", -1)) == 0:
-                return {
-                    "left": int(m["left"]),
-                    "top": int(m["top"]),
-                    "width": int(m["width"]),
-                    "height": int(m["height"]),
-                }
-        m = singles[0]
-        return {
-            "left": int(m["left"]),
-            "top": int(m["top"]),
-            "width": int(m["width"]),
-            "height": int(m["height"]),
-        }
-
-    idx = min(monitor_index, len(monitors) - 1)
-    m = monitors[idx]
-    return {
-        "left": int(m["left"]),
-        "top": int(m["top"]),
-        "width": int(m["width"]),
-        "height": int(m["height"]),
-    }
+        primary = [m for m in singles if int(m.get("left", -1)) == 0 and int(m.get("top", -1)) == 0]
+        chosen = (primary or singles)[0]
+    else:
+        chosen = monitors[min(monitor_index, len(monitors) - 1)]
+    return {key: int(chosen[key]) for key in ("left", "top", "width", "height")}
 
 
 class ScreenCapturer:
-    """Wrapper ultraleve em cima do `mss` com auto-trava na janela do LoL (multi-monitor seguro)."""
+    """Captura a janela do LoL (multi-monitor seguro) escolhendo sozinha entre GDI e DXGI."""
 
     def __init__(
         self,
@@ -178,147 +157,202 @@ class ScreenCapturer:
         minimap_side: str = "right",
         minimap_ratio: float = 0.22,
         lane_max_width: int = 1280,
+        backend: str = "auto",
+        dxgi: DxgiGrabber | None = None,
     ):
         self.monitor_index = monitor_index
-        self.minimap_side = minimap_side
-        self.minimap_ratio = minimap_ratio
+        self.minimap_box = MinimapBox(ratio=minimap_ratio, side=minimap_side)
         self.lane_max_width = lane_max_width
-        self._tls = threading.local()
-        self._handles_lock = threading.Lock()
-        self._handles: list[Any] = []
-        self._cached_lol_rect: tuple[int, int, int, int] | None = None
-        self._cached_lol_rect_ts: float = 0.0
+        self.backend = backend if backend in {"auto", "mss", "dxgi"} else "auto"
+        self.active_backend = ""  # último método que entregou imagem ("mss" ou "dxgi")
+        self.last_problem = ""  # motivo da última captura sem imagem (vazio = tudo certo)
+        self._dxgi = dxgi or DxgiGrabber()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-captura")
+        self._sct: Any | None = None  # usado só dentro da thread de captura
+        self._prefer_dxgi_until = 0.0
+        self._black_streak = 0
+        self._cached_window: tuple[tuple[int, int, int, int] | None, bool] = (None, False)
+        self._cached_window_ts: float = 0.0
+        self._closed = False
 
-    def _get_lol_rect_cached(self) -> tuple[int, int, int, int] | None:
+    def set_minimap_box(self, box: MinimapBox) -> None:
+        self.minimap_box = box
+
+    def _window_state(self) -> tuple[tuple[int, int, int, int] | None, bool]:
+        """(área da janela do LoL, está em tela cheia exclusiva?) com cache de 1,5s."""
         now = time.monotonic()
-        if (now - self._cached_lol_rect_ts) >= 1.5:
-            self._cached_lol_rect = get_lol_window_rect()
-            self._cached_lol_rect_ts = now
-        return self._cached_lol_rect
+        if (now - self._cached_window_ts) >= 1.5:
+            self._cached_window = (get_lol_window_rect(), is_exclusive_fullscreen())
+            self._cached_window_ts = now
+        return self._cached_window
 
     def _get_sct(self) -> Any | None:
-        sct = getattr(self._tls, "sct", None)
-        if sct is not None:
-            return sct
-        try:
-            import mss
-        except ImportError:
-            return None
-        try:
-            sct = mss.mss()
-            self._tls.sct = sct
-            with self._handles_lock:
-                self._handles.append(sct)
-            return sct
-        except Exception:
-            return None
+        if self._sct is None:
+            try:
+                import mss
 
-    def _reset_thread_sct(self) -> None:
-        sct = getattr(self._tls, "sct", None)
+                self._sct = mss.mss()
+            except Exception as exc:
+                self.last_problem = f"mss indisponível ({exc})"
+        return self._sct
+
+    def _reset_sct(self) -> None:
+        sct, self._sct = self._sct, None
         if sct is not None:
-            self._tls.sct = None
             try:
                 sct.close()
             except Exception:
                 pass
-            with self._handles_lock:
-                try:
-                    self._handles.remove(sct)
-                except ValueError:
-                    pass
 
     def close(self) -> None:
-        """Libera todos os handles GDI do `mss` criados pelas threads."""
-        with self._handles_lock:
-            handles = list(self._handles)
-            self._handles.clear()
-        self._tls.sct = None
-        for sct in handles:
-            try:
-                sct.close()
-            except Exception:
-                pass
+        """Libera os recursos de captura."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._executor.submit(self._reset_sct)
+        except RuntimeError:
+            pass
+        self._executor.shutdown(wait=False)
+        self._dxgi.close()
 
     def describe_capture_target(self) -> list[str]:
         """Retorna linhas de diagnóstico listando monitores detectados e o alvo escolhido."""
-        lines: list[str] = []
+        return self._on_capture_thread(self._describe_target) or ["[AVISO] Captura indisponível neste ambiente."]
+
+    def _describe_target(self) -> list[str]:
         sct = self._get_sct()
         if sct is None:
-            return ["[AVISO] mss indisponível neste ambiente."]
+            return [f"[AVISO] {self.last_problem}"]
+        lines: list[str] = []
         monitors = list(sct.monitors)
         for i, m in enumerate(monitors[1:], start=1):
             is_primary = int(m.get("left", -1)) == 0 and int(m.get("top", -1)) == 0
             tag = " [PRINCIPAL]" if is_primary else ""
-            lines.append(
-                f"  Monitor {i}: {m['width']}x{m['height']} em ({m['left']}, {m['top']}){tag}"
-            )
-        lol_rect = get_lol_window_rect()
+            lines.append(f"  Monitor {i}: {m['width']}x{m['height']} em ({m['left']}, {m['top']}){tag}")
+        lol_rect, fullscreen = self._window_state()
         region = select_target_region(monitors, monitor_index=self.monitor_index, lol_rect=lol_rect)
-        if lol_rect is not None and region is not None:
+        if region is not None:
+            what = "Janela do LoL" if lol_rect is not None else "Monitor (o LoL ainda não está aberto)"
             lines.append(
-                f"  Alvo ativo: Janela do LoL detectada automaticamente "
-                f"({region['width']}x{region['height']} em {region['left']},{region['top']})"
+                f"  Alvo ativo: {what} ({region['width']}x{region['height']} em {region['left']},{region['top']})"
             )
-        elif region is not None:
-            lines.append(
-                f"  Alvo ativo: Monitor Principal/Configurado "
-                f"({region['width']}x{region['height']} em {region['left']},{region['top']}) "
-                f"— quando o LoL abrir, a captura trava automaticamente na janela do jogo."
-            )
+        lines.append(f"  Tela cheia exclusiva: {'SIM' if fullscreen else 'não'}")
         return lines
 
-    def _resolve_region(self, sct: Any) -> dict[str, int] | None:
-        lol_rect = self._get_lol_rect_cached()
-        return select_target_region(list(sct.monitors), monitor_index=self.monitor_index, lol_rect=lol_rect)
+    def _on_capture_thread(self, fn: Any, *args: Any) -> Any:
+        if self._closed:
+            return None
+        try:
+            return self._executor.submit(fn, *args).result(timeout=5.0)
+        except Exception as exc:
+            self.last_problem = f"{type(exc).__name__}: {exc}"
+            return None
+
+    def _game_region(self) -> dict[str, int] | None:
+        lol_rect, _ = self._window_state()
+        if lol_rect is not None:
+            return select_target_region([], lol_rect=lol_rect)
+        sct = self._get_sct()
+        return None if sct is None else select_target_region(list(sct.monitors), monitor_index=self.monitor_index)
+
+    def _grab_mss(self, region: dict[str, int]) -> Image.Image | None:
+        for _attempt in range(2):
+            sct = self._get_sct()
+            if sct is None:
+                return None
+            try:
+                raw = sct.grab(region)
+                return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            except Exception as exc:
+                self.last_problem = f"mss: {exc}"
+                self._reset_sct()
+        return None
+
+    def _grab_region(self, region: dict[str, int]) -> Image.Image | None:
+        """Tenta o método certo para o modo de tela atual e troca se a imagem vier preta."""
+        fullscreen = self._window_state()[1]
+        dxgi_first = self.backend == "dxgi" or (
+            self.backend == "auto" and (fullscreen or time.monotonic() < self._prefer_dxgi_until)
+        )
+        if dxgi_first:
+            order = ["dxgi", "mss"]
+        elif self.backend == "auto" and self._black_streak >= 3:
+            # Só insiste no DXGI (que ocupa mais RAM) depois de algumas imagens pretas seguidas:
+            # uma sozinha pode ser só a tela de carregamento.
+            order = ["mss", "dxgi"]
+        else:
+            order = ["mss"]
+        problems: list[str] = []
+        for name in order:
+            if name == "dxgi" and not self._dxgi.available:
+                problems.append(f"dxgi: {self._dxgi.last_error or 'só existe no Windows'}")
+                continue
+            img = self._dxgi.grab(region) if name == "dxgi" else self._grab_mss(region)
+            if img is None:
+                problems.append(f"dxgi: {self._dxgi.last_error}" if name == "dxgi" else self.last_problem or "mss falhou")
+            elif looks_black(img):
+                problems.append(f"{name}: imagem preta")
+                self._black_streak += 1
+            else:
+                self._black_streak = 0
+                self.active_backend = name
+                self.last_problem = ""
+                if name == "dxgi" and self.backend == "auto":
+                    self._prefer_dxgi_until = time.monotonic() + 30.0
+                return img
+        self.last_problem = "; ".join(problems)
+        return None
+
+    def _grab_full(self) -> Image.Image | None:
+        region = self._game_region()
+        return None if region is None else self._grab_region(region)
+
+    def _grab_part(self, left: int, top: int, size: int, region: dict[str, int]) -> Image.Image | None:
+        return self._grab_region(
+            {"left": region["left"] + left, "top": region["top"] + top, "width": size, "height": size}
+        )
+
+    def _grab_minimap(self) -> Image.Image | None:
+        region = self._game_region()
+        if region is None:
+            return None
+        return self._grab_part(*self.minimap_box.pixels(region["width"], region["height"]), region)
+
+    def _grab_corner(self, side: str) -> Image.Image | None:
+        region = self._game_region()
+        if region is None:
+            return None
+        size = min(region["width"], int(region["height"] * SEARCH_RATIO))
+        left = 0 if side == "left" else region["width"] - size
+        return self._grab_part(left, region["height"] - size, size, region)
 
     def _grab_full_image(self) -> Image.Image | None:
-        for _attempt in range(2):
-            sct = self._get_sct()
-            if sct is None:
-                return None
-            try:
-                region = self._resolve_region(sct)
-                if region is None:
-                    return None
-                raw = sct.grab(region)
-                return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            except Exception:
-                self._reset_thread_sct()
-        return None
+        return self._on_capture_thread(self._grab_full)
 
     def capture_minimap_image(self) -> Image.Image | None:
-        """Captura APENAS a região do minimapa (~1 ms no Windows) para o rastreador a 2 FPS."""
-        for _attempt in range(2):
-            sct = self._get_sct()
-            if sct is None:
-                return None
-            try:
-                mon = self._resolve_region(sct)
-                if mon is None:
-                    return None
-                w = int(mon["width"])
-                h = int(mon["height"])
-                side_px = max(64, min(w, h, int(h * self.minimap_ratio)))
-                left = int(mon["left"]) if self.minimap_side == "left" else int(mon["left"]) + max(0, w - side_px)
-                top = int(mon["top"]) + max(0, h - side_px)
-                region = {"left": left, "top": top, "width": side_px, "height": side_px}
-                raw = sct.grab(region)
-                return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            except Exception:
-                self._reset_thread_sct()
-        return None
+        """Captura APENAS a região do minimapa para o rastreador a 2 FPS."""
+        return self._on_capture_thread(self._grab_minimap)
+
+    def capture_corner(self, side: str) -> Image.Image | None:
+        """Canto inferior da tela, com folga, para descobrir o tamanho real do minimapa."""
+        return self._on_capture_thread(self._grab_corner, side)
+
+    def _encode(self, img: Image.Image, prev_img: Image.Image | None = None, gap_s: float = 0.0) -> ScreenCapture:
+        return crop_and_encode(
+            img,
+            minimap_side=self.minimap_box.side,
+            minimap_ratio=self.minimap_box.ratio,
+            minimap_margin=self.minimap_box.margin,
+            lane_max_width=self.lane_max_width,
+            prev_img=prev_img,
+            frame_gap_s=gap_s,
+        )
 
     def capture(self) -> ScreenCapture | None:
         """Captura 1 quadro nítido em 720p + minimapa ampliado."""
         img = self._grab_full_image()
-        if img is None:
-            return None
-        return crop_and_encode(
-            img,
-            minimap_side=self.minimap_side,
-            minimap_ratio=self.minimap_ratio,
-            lane_max_width=self.lane_max_width,
-        )
+        return None if img is None else self._encode(img)
 
     def capture_wave_pair(self, gap_s: float = 2.2) -> ScreenCapture | None:
         """Captura 2 quadros espaçados por `gap_s` para revelar a direção real da wave."""
@@ -327,21 +361,7 @@ class ScreenCapturer:
             return None
         time.sleep(max(0.5, gap_s))
         img_b = self._grab_full_image()
-        if img_b is None:
-            return crop_and_encode(
-                img_a,
-                minimap_side=self.minimap_side,
-                minimap_ratio=self.minimap_ratio,
-                lane_max_width=self.lane_max_width,
-            )
-        return crop_and_encode(
-            img_b,
-            minimap_side=self.minimap_side,
-            minimap_ratio=self.minimap_ratio,
-            lane_max_width=self.lane_max_width,
-            prev_img=img_a,
-            frame_gap_s=gap_s,
-        )
+        return self._encode(img_a) if img_b is None else self._encode(img_b, prev_img=img_a, gap_s=gap_s)
 
     def save_debug_images(self, output_dir: Path | str = ".") -> tuple[Path, Path] | None:
         """Salva debug_lane.jpg e debug_minimap.jpg para conferir enquadramento em 720p."""

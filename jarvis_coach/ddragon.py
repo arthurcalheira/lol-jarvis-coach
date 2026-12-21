@@ -26,6 +26,7 @@ from PIL import Image
 VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
 CHAMPIONS_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/pt_BR/champion.json"
 CHAMPIONS_EN_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/champion.json"
+MAP_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/img/map/map11.png"
 ITEMS_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/pt_BR/item.json"
 ICON_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/img/champion/{key}.png"
 
@@ -336,6 +337,23 @@ class DataDragonClient:
         if fallback.lower().startswith("game_character_displayname_"):
             fallback = fallback[len("game_character_displayname_") :]
         return re.sub(r"[^A-Za-z0-9]", "", fallback)
+
+    def get_map_image(self) -> Image.Image | None:
+        """Imagem oficial de Summoner's Rift, usada para achar o tamanho do minimapa na tela."""
+        path = self.icons_dir / "map11.png"
+        if not path.exists():
+            version = self.get_latest_version()
+            raw = self._fetch_bytes(MAP_URL_TMPL.format(version=version)) if version else None
+            if not raw:
+                return None
+            self.icons_dir.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        try:
+            with Image.open(path) as img:
+                return img.convert("RGBA")
+        except OSError:
+            path.unlink(missing_ok=True)
+            return None
 
     def get_champion_icon(self, champion_name: str, raw_champion_name: str = "") -> Image.Image | None:
         """Retorna o retrato RGB do campeão do cache local ou baixa uma única vez do Data Dragon."""

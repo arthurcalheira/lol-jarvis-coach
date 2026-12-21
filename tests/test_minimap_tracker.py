@@ -94,33 +94,118 @@ class TestMinimapTracker(unittest.TestCase):
         found = {d.champion for d in dets}
         self.assertEqual(found, {"Lee Sin", "Nautilus"})
 
-    def test_temporal_confirmation_tactical_alert_cooldown_and_memory(self) -> None:
-        lee_icon = _make_portrait((35, 75, 165), (225, 180, 125), (210, 35, 35))
-        tracker = MinimapTracker(confirm_frames=2, alert_cooldown_s=35.0)
-        tracker.register_enemy_icon("Lee Sin", lee_icon)
+    # ------------------------------------------------------------------
+    # Direção do movimento e alertas
+    # ------------------------------------------------------------------
+    LEE = _make_portrait((35, 75, 165), (225, 180, 125), (210, 35, 35))
+    YASUO = _make_portrait((25, 45, 95), (210, 220, 240), (60, 140, 220))
 
+    def _tracker(self) -> MinimapTracker:
+        tracker = MinimapTracker()
+        tracker.register_enemy_icon("Lee Sin", self.LEE)
+        tracker.register_enemy_icon("Yasuo", self.YASUO)
+        return tracker
+
+    def _snap(self, t: float, **player_changes):
+        payload = _build_payload(t, 4, 600, 700, 800, 25, (0, 0, 0))
+        for champ, changes in player_changes.items():
+            for p in payload["allPlayers"]:
+                if p["championName"].replace(" ", "") == champ:
+                    p.update(changes)
+        snap = parse_allgamedata(payload)
+        assert snap is not None
+        return snap
+
+    def _walk(self, tracker, start, end, seconds, t0=300.0, icon=None, can_alert=lambda _p: True, **changes):
+        """Anda em linha reta a 2 FPS; o snapshot só é renovado a cada 1,5s, como no jogo."""
+        alerts = []
+        frames = int(seconds * 2) + 1
+        for i in range(frames):
+            k = i / max(1, frames - 1)
+            mini = self._base_minimap()
+            x = start[0] + (end[0] - start[0]) * k
+            y = start[1] + (end[1] - start[1]) * k
+            _paste_enemy_ring(mini, icon or self.LEE, round(x * 180), round(y * 180), r_ring=8)
+            now = t0 + i * 0.5
+            snap = self._snap(t0 + (i // 3) * 1.5, **changes)
+            alerts += tracker.update(mini, snap, now_s=now, can_alert=can_alert)
+        return alerts
+
+    def test_jungler_standing_in_river_is_not_called_as_coming(self) -> None:
+        tracker = self._tracker()
+        self.assertEqual(self._walk(tracker, (0.32, 0.32), (0.32, 0.32), 20), [])
+        mem = tracker.format_map_memory(320.0)
+        self.assertIn("Lee Sin: Rio Superior", mem)
+        self.assertNotIn("indo pro Mid", mem)
+
+    def test_jungler_walking_to_mid_alerts_once_with_right_side(self) -> None:
+        tracker = self._tracker()
+        alerts = self._walk(tracker, (0.27, 0.27), (0.44, 0.44), 6)
+        self.assertEqual([a.priority for a in alerts], ["alta"])
+        self.assertIn("vindo pro Mid pelo lado de cima", alerts[0].message)
+        self.assertIn("lado de baixo", alerts[0].message)
+
+        alerts = self._walk(self._tracker(), (0.73, 0.73), (0.56, 0.56), 6)
+        self.assertIn("pelo lado de baixo", alerts[0].message)
+
+    def test_jungler_walking_away_from_mid_does_not_alert(self) -> None:
+        tracker = self._tracker()
+        self.assertEqual(self._walk(tracker, (0.42, 0.42), (0.27, 0.27), 6), [])
+        self.assertIn("se afastando do Mid", tracker.format_map_memory(306.0))
+
+    def test_never_says_mid_is_free_unless_opponent_is_dead(self) -> None:
+        alerts = self._walk(self._tracker(), (0.92, 0.75), (0.92, 0.70), 5)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].priority, "normal")
+        self.assertIn("no Bot", alerts[0].message)
+        self.assertNotIn("livre", alerts[0].message.lower())
+
+        dead = {"isDead": True, "respawnTimer": 15.0}
+        alerts = self._walk(self._tracker(), (0.92, 0.75), (0.92, 0.70), 5, Yasuo=dead)
+        self.assertIn("Mid livre", alerts[0].message)
+
+    def test_lane_opponent_in_mid_never_alerts(self) -> None:
+        self.assertEqual(self._walk(self._tracker(), (0.58, 0.42), (0.50, 0.50), 8, icon=self.YASUO), [])
+
+    def test_no_lane_alerts_after_laning_phase(self) -> None:
+        self.assertEqual(self._walk(self._tracker(), (0.27, 0.27), (0.44, 0.44), 6, t0=1800.0), [])
+
+    def test_blocked_alert_does_not_waste_cooldown(self) -> None:
+        tracker = self._tracker()
+        self.assertEqual(self._walk(tracker, (0.27, 0.27), (0.37, 0.37), 3.5, can_alert=lambda _p: False), [])
+        self.assertEqual(len(self._walk(tracker, (0.38, 0.38), (0.44, 0.44), 2.0, t0=304.0)), 1)
+
+    def test_short_gap_keeps_track_and_dead_enemy_leaves_memory(self) -> None:
+        tracker = self._tracker()
+        self._walk(tracker, (0.30, 0.30), (0.34, 0.34), 1.5, can_alert=lambda _p: False)
+        tracker.update(self._base_minimap(), self._snap(301.5), now_s=302.0)  # sumiu 1 quadro
+        # Só 1 quadro depois do sumiço já basta: o caminho anterior continuou valendo
+        self.assertEqual(len(self._walk(tracker, (0.37, 0.37), (0.37, 0.37), 0.0, t0=302.5)), 1)
+
+        dead = {"isDead": True, "respawnTimer": 12.0}
+        tracker.update(self._base_minimap(), self._snap(306.0, LeeSin=dead), now_s=306.0)
+        self.assertNotIn("Lee Sin", tracker.format_map_memory(306.0))
+
+    def test_unknown_champion_and_red_ping_are_not_forced_into_a_name(self) -> None:
+        tracker = self._tracker()
+        stranger = _make_portrait((150, 120, 30), (60, 30, 90), (240, 240, 120))
         mini = self._base_minimap()
-        _paste_enemy_ring(mini, lee_icon, 58, 58, r_ring=9)  # RIO_SUPERIOR
+        _paste_enemy_ring(mini, stranger, 58, 58, r_ring=9)
+        ImageDraw.Draw(mini).ellipse([110, 110, 128, 128], outline=(235, 40, 40), width=2)
+        self.assertEqual(tracker.detect_frame(mini, {"Lee Sin", "Yasuo"}), [])
 
-        snap1 = parse_allgamedata(_build_payload(200.0, 4, 600, 700, 800, 25, (0, 0, 0)))
-        snap2 = parse_allgamedata(_build_payload(200.5, 4, 600, 700, 800, 25, (0, 0, 0)))
-        snap3 = parse_allgamedata(_build_payload(202.0, 4, 600, 700, 800, 25, (0, 0, 0)))
-        assert snap1 and snap2 and snap3
-
-        # 1º quadro: ainda não confirmado
-        self.assertEqual(tracker.update(mini, snap1), [])
-        # 2º quadro consecutivo: confirma e dispara alerta urgente de gank!
-        alerts2 = tracker.update(mini, snap2)
-        self.assertEqual(len(alerts2), 1)
-        self.assertEqual(alerts2[0].champion, "Lee Sin")
-        self.assertEqual(alerts2[0].priority, "alta")
-        self.assertIn("baixo", alerts2[0].message.lower())
-
-        # 3º quadro logo em seguida: bloqueado por cooldown (sem spam)
-        self.assertEqual(tracker.update(mini, snap3), [])
-        mem = tracker.format_map_memory(210.0)
-        self.assertIn("Lee Sin", mem)
-        self.assertIn("Rio Superior", mem)
+    def test_champion_touching_minion_wave_keeps_right_position(self) -> None:
+        tracker = self._tracker()
+        self._walk(tracker, (0.56, 0.44), (0.60, 0.40), 4, icon=self.YASUO)  # aprende o tamanho do ícone
+        mini = self._base_minimap()
+        for i in range(6):
+            x, y = 97 + 3 * i, 83 - 3 * i
+            ImageDraw.Draw(mini).ellipse([x - 1, y - 1, x + 2, y + 2], fill=(230, 35, 35))
+        _paste_enemy_ring(mini, self.YASUO, 90, 90, r_ring=8)
+        dets = tracker.detect_frame(mini, {"Lee Sin", "Yasuo"})
+        self.assertEqual([d.champion for d in dets], ["Yasuo"])
+        self.assertEqual(dets[0].zone, "MID_LANE")
+        self.assertAlmostEqual(dets[0].nx, 0.5, delta=0.03)
 
     def test_sr_zones_and_latency_budget(self) -> None:
         self.assertEqual(classify_sr_zone(0.50, 0.50, "ORDER"), "MID_LANE")
@@ -130,6 +215,10 @@ class TestMinimapTracker(unittest.TestCase):
         self.assertEqual(classify_sr_zone(0.88, 0.90, "ORDER"), "BOT_LANE")
         self.assertEqual(classify_sr_zone(0.10, 0.92, "ORDER"), "BASE_ALIADA")
         self.assertEqual(classify_sr_zone(0.10, 0.92, "CHAOS"), "BASE_INIMIGA")
+        # Gromp de cada lado é selva, não lane; torres dos inibidores laterais são base
+        self.assertEqual(classify_sr_zone(0.86, 0.57, "ORDER"), "SELVA_BOT_INIMIGA")
+        self.assertEqual(classify_sr_zone(0.15, 0.44, "ORDER"), "SELVA_TOP_ALIADA")
+        self.assertEqual(classify_sr_zone(0.71, 0.09, "ORDER"), "BASE_INIMIGA")
 
         lee_icon = _make_portrait((35, 75, 165), (225, 180, 125), (210, 35, 35))
         tracker = MinimapTracker()
