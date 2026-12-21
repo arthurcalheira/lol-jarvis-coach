@@ -371,6 +371,7 @@ def run_simulation(config: Config, speak: bool = True) -> None:
             if decision.speak:
                 engine.mark_spoken(snap.game_time_s)
                 memory.note_jarvis(snap.clock, decision.text)
+                brain.remember_spoken(snap.clock, decision.text)
                 if speaker is not None:
                     speaker.speak(decision.text)
                     speaker.wait_idle(timeout_s=15.0)

@@ -137,6 +137,18 @@ def parse_proactive_json(raw_text: str) -> CoachDecision:
     return CoachDecision(speak=True, text=text, priority="normal")
 
 
+REQUEST_TIMEOUT_MS = 15_000
+POSTGAME_TIMEOUT_MS = 60_000
+FAILOVER_BUDGET_S = 20.0  # depois disso a resposta já não serve: não tenta mais um modelo
+
+
+def is_network_error(exc: BaseException) -> tuple[bool, bool]:
+    """(é falha de rede, foi por tempo esgotado). Olha os nomes para não depender do httpx aqui."""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    timed_out = isinstance(exc, TimeoutError) or bool(names & {"TimeoutException", "ServerTimeoutError"})
+    return timed_out or isinstance(exc, ConnectionError) or "TransportError" in names, timed_out
+
+
 class GeminiBrain:
     """Encapsula chamadas multimodais (streaming e JSON) ao Gemini Helium via `google-genai`."""
 
@@ -187,7 +199,10 @@ class GeminiBrain:
             )
         from google import genai
 
-        self._client = genai.Client(api_key=self.config.gemini_api_key)
+        # Sem limite, uma conexão que morre no meio trava a análise (e o Jarvis inteiro) para sempre.
+        self._client = genai.Client(
+            api_key=self.config.gemini_api_key, http_options={"timeout": REQUEST_TIMEOUT_MS}
+        )
         return self._client
 
     def _recent_memory_block(self) -> str:
@@ -283,12 +298,16 @@ class GeminiBrain:
             parts.append(types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"))
         return parts
 
-    def _make_config(self, thinking_level: str, json_mode: bool, use_thinking: bool) -> Any:
+    def _make_config(
+        self, thinking_level: str, json_mode: bool, use_thinking: bool, timeout_ms: int | None = None
+    ) -> Any:
         from google.genai import types
 
         kwargs: dict[str, Any] = {"system_instruction": self._system_prompt}
         if json_mode:
             kwargs["response_mime_type"] = "application/json"
+        if timeout_ms is not None:
+            kwargs["http_options"] = {"timeout": timeout_ms}
         if use_thinking:
             try:
                 kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
@@ -305,6 +324,7 @@ class GeminiBrain:
         candidates = self._candidate_models()
         last_exc: Exception | None = None
         saw_rate_limit = False
+        started = time.monotonic()
 
         for idx, model_name in enumerate(candidates):
             use_thinking = model_name not in self._thinking_unsupported_models
@@ -316,6 +336,14 @@ class GeminiBrain:
                 except Exception as exc:
                     if not can_retry():
                         raise
+                    network, timed_out = is_network_error(exc)
+                    if network:
+                        last_exc = exc
+                        if timed_out:
+                            self._model_cooldown_until[model_name] = time.monotonic() + 60.0
+                        if time.monotonic() - started >= FAILOVER_BUDGET_S:
+                            raise
+                        break
                     should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
                     # Erro de parâmetro thinking nesse modelo: tenta o mesmo modelo sem thinking_config.
                     if use_thinking and is_thinking_err and not should_failover:
@@ -338,19 +366,23 @@ class GeminiBrain:
                 "Limite temporário da API atingido em todos os modelos (429). Pausando avisos por 45s."
             ) from last_exc
         self._rate_limit_until = time.monotonic() + 30.0
+        if last_exc is not None and is_network_error(last_exc)[0]:
+            raise RuntimeError("Sem resposta do Gemini (internet instável).") from last_exc
         raise RuntimeError(
             "Servidores do Gemini temporariamente sobrecarregados (503) em todos os modelos de fallback. "
             "Tente novamente em alguns segundos."
         ) from last_exc
 
-    def _generate(self, contents: list[Any], thinking_level: str, json_mode: bool = False) -> str:
+    def _generate(
+        self, contents: list[Any], thinking_level: str, json_mode: bool = False, timeout_ms: int | None = None
+    ) -> str:
         client = self._get_client()
 
         def _attempt(model_name: str, use_thinking: bool) -> str:
             response = client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=self._make_config(thinking_level, json_mode, use_thinking),
+                config=self._make_config(thinking_level, json_mode, use_thinking, timeout_ms),
             )
             return (getattr(response, "text", None) or "").strip()
 
@@ -457,8 +489,8 @@ class GeminiBrain:
         if decision.speak and not force_speak and is_repetitive(decision.text, list(self._recent_calls)):
             return CoachDecision(speak=False, text="")
 
-        if decision.speak:
-            self._recent_calls.append(f"[{snapshot.clock}] {decision.text}")
+        # Não guarda em _recent_calls aqui: a call ainda pode ser descartada antes de ser falada.
+        # Quem fala chama `remember_spoken`.
         return decision
 
     def answer_voice_question(
@@ -581,7 +613,7 @@ class GeminiBrain:
             '}'
         )
         parts = self._build_parts(prompt)
-        raw = self._generate(parts, thinking_level=self.config.thinking_postgame, json_mode=True)
+        raw = self._generate(parts, thinking_level=self.config.thinking_postgame, json_mode=True, timeout_ms=POSTGAME_TIMEOUT_MS)
 
         cleaned = raw.strip()
         if cleaned.startswith("```"):

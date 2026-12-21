@@ -591,7 +591,7 @@ class LivePCMPlayer:
     def __init__(self, sample_rate: int = 24000, volume: float = 0.85) -> None:
         self.sample_rate = sample_rate
         self.volume = volume
-        self._queue: queue.Queue[bytes | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue()
         self._stop_event = threading.Event()
         self._is_playing = threading.Event()
         self._clear_generation = 0
@@ -607,7 +607,8 @@ class LivePCMPlayer:
     def push_pcm(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes or self._stop_event.is_set():
             return
-        self._queue.put(pcm_bytes)
+        # Cada pedaço leva a geração em que nasceu: um corte descarta os velhos, nunca o começo do novo.
+        self._queue.put((self._clear_generation, pcm_bytes))
 
     def clear(self) -> None:
         """Barge-in instantâneo: descarta fila e corta reprodução em <10 ms."""
@@ -645,18 +646,21 @@ class LivePCMPlayer:
                     break
             return
 
+        carried: tuple[int, bytes] | None = None  # 1º pedaço de uma fala nova achado no fim da anterior
         while not self._stop_event.is_set():
-            try:
-                first_chunk = self._queue.get(timeout=0.15)
-            except queue.Empty:
-                self._is_playing.clear()
-                continue
-            if first_chunk is None:
+            item, carried = carried, None
+            if item is None:
+                try:
+                    item = self._queue.get(timeout=0.15)
+                except queue.Empty:
+                    self._is_playing.clear()
+                    continue
                 self._queue.task_done()
-                break
-
-            with self._gen_lock:
-                my_gen = self._clear_generation
+                if item is None:
+                    break
+            my_gen, first_chunk = item
+            if my_gen != self._clear_generation:
+                continue
 
             self._is_playing.set()
             stream = None
@@ -670,29 +674,24 @@ class LivePCMPlayer:
                 self._stream = stream
                 stream.start()
                 stream.write(scale_pcm16(first_chunk, self.volume))
-                self._queue.task_done()
 
-                while not self._stop_event.is_set():
-                    with self._gen_lock:
-                        if self._clear_generation != my_gen:
-                            break
+                while not self._stop_event.is_set() and self._clear_generation == my_gen:
                     try:
                         # 0.85s absorve oscilação de Wi-Fi sem fechar/reabrir o stream no meio da frase
-                        chunk = self._queue.get(timeout=0.85)
+                        item = self._queue.get(timeout=0.85)
                     except queue.Empty:
                         break
-                    if chunk is None:
-                        self._queue.task_done()
+                    self._queue.task_done()
+                    if item is None:
                         self._stop_event.set()
                         break
-                    with self._gen_lock:
-                        if self._clear_generation != my_gen:
-                            self._queue.task_done()
-                            break
-                    stream.write(scale_pcm16(chunk, self.volume))
-                    self._queue.task_done()
+                    if item[0] != my_gen or self._clear_generation != my_gen:
+                        carried = item
+                        break
+                    stream.write(scale_pcm16(item[1], self.volume))
             except Exception as exc:
-                print(f"[AVISO VOZ] Erro no stream PCM Live: {exc}", flush=True)
+                if self._clear_generation == my_gen:  # senão foi só o corte de voz abortando o stream
+                    print(f"[AVISO VOZ] Erro no stream PCM Live: {exc}", flush=True)
             finally:
                 self._stream = None
                 if stream is not None:

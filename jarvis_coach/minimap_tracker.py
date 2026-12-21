@@ -556,6 +556,9 @@ class MinimapTracker:
         for det in self.confirmed_now:
             if det.champion == opponent or det.zone == "MID_LANE":
                 continue
+            # Farmar indo de um acampamento a outro também aproxima do Mid: só conta quando ele sai de casa.
+            if det.zone in {"SELVA_TOP_INIMIGA", "SELVA_BOT_INIMIGA", "BASE_INIMIGA"}:
+                continue
             net, span, dist = self._tracks[det.champion].mid_progress(now_s)
             is_jg = det.champion == jungler
             min_net, max_dist = (0.026, 0.28) if is_jg else (0.045, 0.24)

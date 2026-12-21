@@ -20,7 +20,7 @@ from jarvis_coach.minimap_calibration import MinimapBox
 from jarvis_coach.minimap_tracker import MinimapAlert
 from jarvis_coach.simulator import _build_payload
 from jarvis_coach.triggers import CoachTrigger
-from jarvis_coach.voice import JarvisSpeaker
+from jarvis_coach.voice import JarvisSpeaker, LivePCMPlayer
 
 
 class _FakeSpeaker:
@@ -50,6 +50,9 @@ class _FakeLive:
         self.is_busy = False
         self.is_answering_player = False
         self.fatal_error = None
+        self.drops = 0
+        self.ended: list[bool] = []
+        self.wavs: list[bytes] = []
 
     def prompt_speech(self, text, capture=None, for_player=False) -> bool:
         self.prompts.append(text)
@@ -57,6 +60,17 @@ class _FakeLive:
 
     def sync_idle_context(self, text) -> bool:
         self.synced.append(text)
+        return True
+
+    def send_audio_chunk(self, _pcm) -> bool:
+        return True
+
+    def end_audio_turn(self, expect_reply=True) -> bool:
+        self.ended.append(expect_reply)
+        return True
+
+    def send_wav_utterance(self, wav, context_text="", capture=None) -> bool:
+        self.wavs.append(wav)
         return True
 
     def start_fresh(self) -> bool:
@@ -165,6 +179,35 @@ class TestCoachFlow(unittest.TestCase):
                 self.coach._last_player_request_t = 0.0
                 self.coach._last_snapshot = snap
 
+    def test_dropped_objective_warning_comes_back(self) -> None:
+        self._start(560.0)
+        engine = self.coach.triggers
+        engine._last_spoken_game_s = -999.0
+        window = SimpleNamespace(key="drag-x", label="Dragão", seconds_until=lambda now: 620.0 - now, alive=False)
+        engine.objectives.active_windows = lambda _now: [window]  # type: ignore[method-assign]
+        self.coach._proactive_muted = True  # descartada na hora de falar
+        first = engine.evaluate(self._snap(561.0))
+        self.assertEqual(first.kind, "OBJECTIVE_SOON")
+        self._trigger(self.coach._last_snapshot, kind="WAVE_CHECK")  # outro gatilho não rearma este
+        self.assertNotEqual(getattr(engine.evaluate(self._snap(562.0)), "kind", ""), "OBJECTIVE_SOON")
+
+        engine._warned_objectives.clear()
+        again = engine.evaluate(self._snap(563.0))
+        self.coach._busy_lock.acquire()
+        self.coach._run_proactive_trigger(self._snap(563.0), again, False)
+        self.coach._proactive_muted = False
+        self.assertEqual(engine.evaluate(self._snap(565.0)).kind, "OBJECTIVE_SOON")
+
+    def test_early_death_gets_review_despite_short_respawn(self) -> None:
+        self._start(200.0)
+        me = self.coach._last_snapshot.me.game_name
+        kill = {"EventID": 4, "EventName": "ChampionKill", "EventTime": 210.0, "KillerName": "InimigoMid", "VictimName": me, "Assisters": []}
+        payload = _build_payload(211.0, 3, 300, 0, 700, 20, (0, 1, 0), my_dead=True, respawn=10.0, events=[kill])
+        self.coach._handle_active_snapshot(parse_allgamedata(payload))
+        self._wait_idle()
+        self.assertEqual([c["trigger"].kind for c in self.brain_calls], ["DEATH_REVIEW"])
+        self.assertEqual(len(self.speaker.said), 1)
+
     def test_player_request_that_fails_is_spoken_as_failure(self) -> None:
         snap = self._start()
         self.coach.brain.proactive_check = mock.Mock(side_effect=RuntimeError("503"))  # type: ignore[method-assign]
@@ -238,7 +281,10 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._handle_active_snapshot(self._snap(1500.0, events=[end]))
         self.assertFalse(self.coach._in_match)
         self.coach._handle_active_snapshot(self._snap(1503.0, events=[end]))
+        self.coach._handle_no_snapshot()  # a API engasga na tela de vitória
+        self.coach._handle_active_snapshot(self._snap(1506.0, events=[end]))
         self.assertFalse(self.coach._in_match)  # tela de vitória da mesma partida
+        self.assertEqual(self.coach._matches_played, 1)
         self.coach._handle_active_snapshot(self._snap(70.0))
         self.assertTrue(self.coach._in_match)
 
@@ -287,6 +333,23 @@ class TestCoachFlow(unittest.TestCase):
         self.assertEqual(live.fresh, 1)
         self.assertNotIn("MORREU", self.coach.match_memory.render())
 
+    def test_ptt_resends_whole_question_if_connection_changed(self) -> None:
+        live = _FakeLive()
+        self.coach.live_session = live  # type: ignore[assignment]
+        self.coach.recorder = SimpleNamespace(start=lambda on_pcm_chunk=None: True, stop=lambda: b"WAV", is_recording=False)
+        self.coach.api.fetch_snapshot = lambda **_k: None  # type: ignore[method-assign]
+        self.coach._on_ptt_down()
+        self.coach._on_ptt_up()
+        self.assertEqual((live.ended, live.wavs), ([True], []))
+        self.coach._on_ptt_down()
+        live.drops += 1
+        self.coach._on_ptt_up()
+        self._wait_idle()
+        deadline = time.monotonic() + 2.0
+        while not live.wavs and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual((live.ended, live.wavs), ([True], [b"WAV"]))
+
     def test_live_periodic_checks_pass_through_silent_triage(self) -> None:
         live = _FakeLive()
         self.coach.live_session = live  # type: ignore[assignment]
@@ -322,6 +385,37 @@ class TestCoachFlow(unittest.TestCase):
 
 
 class TestSpeakerRobustness(unittest.TestCase):
+    def test_live_player_keeps_first_piece_of_new_reply_after_cut(self) -> None:
+        written: list[bytes] = []
+
+        class _Stream:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            def write(self, data) -> None:
+                written.append(bytes(data))
+
+            def start(self) -> None: ...
+            def stop(self) -> None: ...
+            def close(self) -> None: ...
+            def abort(self) -> None: ...
+
+        with mock.patch.dict("sys.modules", {"sounddevice": SimpleNamespace(RawOutputStream=_Stream)}):
+            player = LivePCMPlayer(volume=1.0)
+            self.addCleanup(player.close)
+            a, b1, b2 = b"\x01\x00", b"\x02\x00", b"\x03\x00"
+            player.push_pcm(a)
+            deadline = time.monotonic() + 2.0
+            while not written and time.monotonic() < deadline:
+                time.sleep(0.005)
+            time.sleep(0.05)  # o player agora espera a continuação da frase velha
+            player.clear()
+            player.push_pcm(b1)
+            player.push_pcm(b2)
+            while len(written) < 3 and time.monotonic() < deadline:
+                time.sleep(0.005)
+        self.assertEqual(written, [a, b1, b2])
+
     def _speaker(self) -> JarvisSpeaker:
         speaker = JarvisSpeaker(Config(gemini_api_key="", tts_engine="edge", enable_beep=False))
         self.addCleanup(speaker.close)

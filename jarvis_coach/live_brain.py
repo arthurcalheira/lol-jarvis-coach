@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import threading
 import time
 import wave
@@ -244,6 +245,13 @@ def extract_wav_pcm(wav_bytes: bytes) -> tuple[bytes, int]:
 STALE_AFTER_S = {"prompt": 6.0, "video_only": 4.0, "idle_context": 15.0, "wav_turn": 12.0}
 
 
+def _go_away_margin_s(go_away: Any) -> float:
+    """Quanto dá para esperar depois do aviso de encerramento ("12.5s"), com 2s de folga."""
+    match = re.match(r"\s*(\d+(?:\.\d+)?)", str(getattr(go_away, "time_left", "") or ""))
+    left = float(match.group(1)) if match else 5.0
+    return min(30.0, max(0.5, left - 2.0))
+
+
 class GeminiLiveSession:
     """Gerencia a conexão WebSocket persistente do Gemini Live 1 em uma thread asyncio dedicada."""
 
@@ -288,6 +296,9 @@ class GeminiLiveSession:
         self._server_generating: bool = False
         self._discard_audio_until: float = 0.0
         self._context_error_reported: bool = False
+        self.drops = 0  # quantas conexões ativas já terminaram (áudio em curso pode ter se perdido)
+        self._renew_by: float = 0.0  # prazo do servidor para trocar de conexão (0 = sem aviso)
+        self._last_audio_chunk_ts: float = 0.0
         self._last_prompt_ts: float = 0.0
         self._ttfa_logged_for_turn: bool = True
 
@@ -523,7 +534,8 @@ class GeminiLiveSession:
 
         while not self._stop_event.is_set():
             connected_at = 0.0
-            seeded = False
+            seeded = dropped = False
+            self._renew_by = 0.0
             model_id = models_to_try[min(model_idx, len(models_to_try) - 1)]
             self._active_model = model_id
             live_cfg = build_live_connect_config(
@@ -573,6 +585,8 @@ class GeminiLiveSession:
                             raise exc
             except Exception as exc:
                 self._connected = False
+                self.drops += connected_at > 0
+                dropped = True
                 err_txt = str(exc)
                 err_low = err_txt.lower()
 
@@ -668,6 +682,7 @@ class GeminiLiveSession:
 
             # Reconexão suave com resumption handle (ex: após go_away de ~57 min)
             self._connected = False
+            self.drops += connected_at > 0 and not dropped
             await asyncio.sleep(0.3)
 
     def _restore_context(self) -> bool:
@@ -714,11 +729,22 @@ class GeminiLiveSession:
             video=types.Blob(data=capture.minimap_jpeg, mime_type="image/jpeg")
         )
 
+    def _should_renew_now(self) -> bool:
+        if self._renew_by <= 0:
+            return False
+        now = time.monotonic()
+        talking = self.is_busy or now - self._last_audio_chunk_ts < 1.0
+        return now >= self._renew_by or not talking
+
     async def _sender_loop(self, session: Any, reconnect_flag: asyncio.Event) -> None:
         from google.genai import types
 
         assert self._outbound is not None
         while not self._stop_event.is_set() and not reconnect_flag.is_set():
+            if self._should_renew_now():
+                self._emit_status("Renovando sessão Live com memória preservada...")
+                reconnect_flag.set()
+                return
             if self._pending_outbound:
                 kind, payload, queued_at = self._pending_outbound.popleft()
             else:
@@ -738,6 +764,7 @@ class GeminiLiveSession:
                 reconnect_flag.set()
                 return
             elif kind == "audio_chunk":
+                self._last_audio_chunk_ts = time.monotonic()
                 await session.send_realtime_input(
                     audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
                 )
@@ -830,9 +857,8 @@ class GeminiLiveSession:
 
                 # Aviso de reconexão suave antes do limite de 10 minutos do WebSocket
                 if getattr(msg, "go_away", None) is not None:
-                    self._emit_status("Renovando sessão Live com memória preservada...")
-                    reconnect_flag.set()
-                    return
+                    # Sobra algum tempo até o corte: o envio espera a conversa terminar para trocar.
+                    self._renew_by = time.monotonic() + _go_away_margin_s(msg.go_away)
 
                 # Cancelamento de tool call em andamento (barge-in do jogador)
                 if getattr(msg, "tool_call_cancellation", None) is not None:

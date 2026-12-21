@@ -13,7 +13,7 @@ from unittest import mock
 
 from jarvis_coach.audio_in import encode_pcm16_wav
 from jarvis_coach.config import Config
-from jarvis_coach.live_brain import GeminiLiveSession, build_live_connect_config, extract_wav_pcm
+from jarvis_coach.live_brain import GeminiLiveSession, _go_away_margin_s, build_live_connect_config, extract_wav_pcm
 from jarvis_coach.screen import ScreenCapture
 
 
@@ -440,6 +440,26 @@ class TestLiveBrain(unittest.TestCase):
         self.assertEqual(player.pushed, [b"v1", b"n1"])
         self.assertEqual(heard, ["velha", "nova"])
         self.assertFalse(session.is_busy)
+
+    def test_renewal_waits_for_the_conversation_to_finish(self) -> None:
+        class _GoAway(_FakeAsyncSession):
+            async def receive(self):
+                yield SimpleNamespace(go_away=SimpleNamespace(time_left="20s"), server_content=None)
+                await asyncio.sleep(5)
+
+        first = _GoAway([])
+        session = self._session([first, _FakeAsyncSession([])])
+        self.assertTrue(session.start(connect_timeout_s=3.0))
+        session._last_audio_chunk_ts = time.monotonic() + 0.3  # jogador falando
+        time.sleep(0.6)
+        self.assertEqual((self.attempts, session.drops), (1, 0))
+        self._wait(lambda: self.attempts == 2 and session.is_connected)
+        self.assertEqual(session.drops, 1)
+
+    def test_go_away_margin(self) -> None:
+        self.assertEqual(_go_away_margin_s(SimpleNamespace(time_left="12.5s")), 10.5)
+        self.assertEqual(_go_away_margin_s(SimpleNamespace(time_left="1s")), 0.5)
+        self.assertEqual(_go_away_margin_s(SimpleNamespace(time_left=None)), 3.0)
 
     def test_stale_prompt_is_not_spoken_late(self) -> None:
         fake = _FakeAsyncSession([])

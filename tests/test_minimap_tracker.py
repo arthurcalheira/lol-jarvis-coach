@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import math
 import unittest
 
 from PIL import Image, ImageDraw
@@ -152,6 +153,18 @@ class TestMinimapTracker(unittest.TestCase):
         tracker = self._tracker()
         self.assertEqual(self._walk(tracker, (0.42, 0.42), (0.27, 0.27), 6), [])
         self.assertIn("se afastando do Mid", tracker.format_map_memory(306.0))
+
+    def test_jungler_between_own_camps_does_not_alert(self) -> None:
+        paths = {
+            "krugs-red": ((0.44, 0.18), (0.48, 0.26)),
+            "red-raptors": ((0.48, 0.26), (0.53, 0.35)),
+            "gromp-blue": ((0.85, 0.57), (0.77, 0.50)),
+            "blue-lobos": ((0.77, 0.50), (0.74, 0.42)),
+        }
+        for name, (start, end) in paths.items():
+            with self.subTest(name):
+                alerts = self._walk(self._tracker(), start, end, math.dist(start, end) / 0.03)
+                self.assertEqual([a.message for a in alerts if a.priority == "alta"], [])
 
     def test_never_says_mid_is_free_unless_opponent_is_dead(self) -> None:
         alerts = self._walk(self._tracker(), (0.92, 0.75), (0.92, 0.70), 5)

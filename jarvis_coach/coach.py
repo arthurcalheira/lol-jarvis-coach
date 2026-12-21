@@ -92,6 +92,7 @@ class JarvisCoach:
         self._proactive_muted = False
         self._hands_free_enabled = config.hands_free_default
         self._ptt_streaming_live = False
+        self._ptt_live_drops = 0
         self._live_fallback_notified = False
 
         self._in_match = False
@@ -531,6 +532,7 @@ class JarvisCoach:
                 self._sync_live_context(snap)
             return
         if not self._busy_lock.acquire(blocking=False):
+            self.triggers.release(trigger)
             return
         threading.Thread(
             target=self._run_proactive_trigger,
@@ -710,7 +712,6 @@ class JarvisCoach:
         self._say_direct(alert.message, interrupt=(alert.priority == "alta"), ttl_s=4.0)
 
     def _handle_no_snapshot(self) -> None:
-        self._match_finished_guard = False
         if not self._in_match:
             return
         if time.monotonic() - self._last_snapshot_at >= MATCH_LOST_AFTER_S:
@@ -733,7 +734,7 @@ class JarvisCoach:
         latest = self._last_snapshot
         if not self._in_match or latest is None or self._is_jarvis_speaking:
             return False
-        if self.triggers.combat.in_combat(self._game_now()):
+        if trigger.kind != "DEATH_REVIEW" and self.triggers.combat.in_combat(self._game_now()):
             return False
         if latest.me.is_dead != snap.me.is_dead:
             return False
@@ -745,8 +746,10 @@ class JarvisCoach:
             capture = self._capture_for_trigger(trigger)
             if trigger.needs_vision and self.config.enable_vision and capture is None and not force_speak:
                 if trigger.kind in PERIODIC_TRIGGERS or not is_lol_window_focused(self.config.require_lol_focus):
+                    self.triggers.release(trigger)
                     return  # Alt-Tab, ou check-in que só existe por causa da imagem
             if not force_speak and not self._still_worth_saying(snap, trigger, started_at):
+                self.triggers.release(trigger)
                 return
 
             # No modo LIVE os check-ins periódicos passam antes pela triagem JSON do Helium (o Live
@@ -780,6 +783,7 @@ class JarvisCoach:
                 return
             if not force_speak and not self._still_worth_saying(snap, trigger, started_at):
                 self._log("CHECK", f"{snap.clock} | Call descartada: a situação mudou enquanto eu pensava.")
+                self.triggers.release(trigger)
                 return
             self.triggers.mark_spoken(snap.game_time_s)
             if not self._using_live_voice:
@@ -813,6 +817,7 @@ class JarvisCoach:
             # em paralelo com áudio ao vivo!). Os dados exatos já estão em sync + tool calling.
             if self.config.enable_vision:
                 threading.Thread(target=self._push_live_frame_only, daemon=True).start()
+            self._ptt_live_drops = self.live_session.drops
             ok = self.recorder.start(on_pcm_chunk=self.live_session.send_audio_chunk)
             if ok:
                 self._ptt_streaming_live = True
@@ -842,6 +847,11 @@ class JarvisCoach:
         wav_bytes = self.recorder.stop()
 
         if was_live_stream and self._using_live_voice and self.live_session is not None:
+            if wav_bytes is not None and self.live_session.drops != self._ptt_live_drops:
+                # A conexão foi trocada no meio da fala e um pedaço se perdeu: manda a gravação inteira.
+                play_beep(520, 45, enabled=self.config.enable_beep)
+                self._answer_recorded_wav(wav_bytes, hands_free=False)
+                return
             # Mesmo num toque curto demais, fecha o turno: pedaços de áudio já podem ter sido enviados.
             self.live_session.end_audio_turn(expect_reply=wav_bytes is not None)
             if wav_bytes is not None:

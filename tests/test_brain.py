@@ -135,7 +135,11 @@ class TestBrain(unittest.TestCase):
         self.assertIn("INTELIGÊNCIA TÁTICA MID", prompt_text)
         self.assertIn("WAVE CLOCK", prompt_text)
 
-        # Anti-repetição bloqueia segunda fala igual
+        # Call gerada mas nunca falada não conta como repetida; depois de falada, conta
+        self.assertTrue(
+            brain.proactive_check(snap, CoachTrigger("HIGH_GOLD_RECALL", "Ouro alto", needs_vision=True), "Dragões 0x0").speak
+        )
+        brain.remember_spoken(snap.clock, dec.text)
         dec2 = brain.proactive_check(snap, CoachTrigger("HIGH_GOLD_RECALL", "Ouro alto", needs_vision=True), "Dragões 0x0", capture=moving_cap)
         self.assertFalse(dec2.speak)
 
@@ -216,6 +220,33 @@ class TestBrain(unittest.TestCase):
         self.assertFalse(
             brain_rl.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=False), "Dragões 0x0").speak
         )
+
+    def test_dead_connection_times_out_and_fails_over(self) -> None:
+        # Mesma hierarquia de nomes do httpx real (ReadTimeout -> TimeoutException)
+        TimeoutException = type("TimeoutException", (Exception,), {})
+        tried: list[str] = []
+
+        class _Models:
+            def generate_content(self, model: str, contents, config):
+                tried.append(model)
+                if model == "gemini-helium":
+                    raise type("ReadTimeout", (TimeoutException,), {})("The read operation timed out")
+                return SimpleNamespace(text='{"falar": true, "fala": "Agrupa pro Dragão."}')
+
+        snap = parse_allgamedata(_build_payload(700.0, 10, 1200, 900, 1100, 90, (2, 1, 2)))
+        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=_Models()))
+        trigger = CoachTrigger("OBJECTIVE_SOON", "Dragão", needs_vision=False)
+        self.assertTrue(brain.proactive_check(snap, trigger, "").speak)
+        self.assertEqual(tried, ["gemini-helium", "gemini-3.8-flash"])
+        brain.proactive_check(snap, trigger, "")
+        self.assertEqual(tried[-1], "gemini-3.8-flash")  # o que travou fica de molho
+
+        def _offline(**_kw):
+            raise ConnectionError("rede caiu")
+
+        offline = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=SimpleNamespace(generate_content=_offline)))
+        with self.assertRaisesRegex(RuntimeError, "internet"):
+            offline.proactive_check(snap, trigger, "")
 
     def test_503_automatic_failover_chain_and_cooldown(self) -> None:
         class _FailoverModels:

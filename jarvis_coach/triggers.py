@@ -12,6 +12,7 @@ Timers oficiais de Summoner's Rift na Season 2026 (Patch 26.1+):
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from .config import Config
 from .live_api import GameEvent, GameSnapshot, format_clock, parse_structure_name
@@ -234,6 +235,11 @@ class TriggerEngine:
     ocupado ou silenciado naquele instante.
     """
 
+    # Estado dos avisos que só saem uma vez (devolvido por `release` se a fala for descartada)
+    _ONE_SHOTS = (
+        "_match_start_sent", "_first_gank_warned", "_enemy_lvl6_warned", "_side_swap_warned", "_pending_spike",
+        "_last_item_spike_s", "_handled_fight_end_s", "_last_death_review_s", "_warned_objectives", "_handled_events",
+    )
     ITEM_SPIKE_TTL_S = 45.0
     DEATH_REVIEW_TTL_S = 8.0
 
@@ -244,6 +250,7 @@ class TriggerEngine:
         self.reset()
 
     def reset(self) -> None:
+        self._consumed: tuple[CoachTrigger, dict[str, tuple[Any, Any]]] | None = None
         self.objectives.reset()
         self.combat.reset()
         self._last_game_time_s: float = -1.0
@@ -284,10 +291,38 @@ class TriggerEngine:
 
     def evaluate(self, snap: GameSnapshot, can_speak: bool = True) -> CoachTrigger | None:
         """Atualiza o estado e devolve no máximo um gatilho (a ordem das checagens é a prioridade)."""
-        now_s = snap.game_time_s
         self._observe(snap)
-        if not can_speak or self.combat.in_combat(now_s):
+        if not can_speak:
             return None
+        before = self._one_shot_state()
+        trigger = self._choose(snap)
+        if trigger is not None:
+            after = self._one_shot_state()
+            self._consumed = (trigger, {k: (before[k], after[k]) for k in after if after[k] != before[k]})
+        return trigger
+
+    def _one_shot_state(self) -> dict[str, Any]:
+        state = {name: getattr(self, name) for name in self._ONE_SHOTS}
+        return {k: frozenset(v) if isinstance(v, set) else v for k, v in state.items()}
+
+    def release(self, trigger: CoachTrigger) -> None:
+        """A call foi descartada antes de ser falada: rearma o aviso único para tentar de novo."""
+        if self._consumed is None or self._consumed[0] is not trigger:
+            return
+        changes, self._consumed = self._consumed[1], None
+        for name, (old, new) in changes.items():
+            current = getattr(self, name)
+            if isinstance(current, set):
+                current.difference_update(new - old)
+            elif current == new:
+                setattr(self, name, old)
+
+    def _choose(self, snap: GameSnapshot) -> CoachTrigger | None:
+        now_s = snap.game_time_s
+        if self.combat.in_combat(now_s):
+            # Na rota, a própria morte encerra a luta do jogador, e o respawn cedo é curto demais
+            # para esperar a calmaria. Depois da rota o time segue lutando: espera o AFTER_FIGHT.
+            return self._death_review(snap) if snap.phase == "early_lane" else None
 
         is_sr = snap.is_summoners_rift
 
