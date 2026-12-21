@@ -62,6 +62,7 @@ Baixe em [python.org/downloads](https://www.python.org/downloads/) e marque **"A
 3. No League of Legends, configure: **Vídeo → Modo de Janela → Sem Moldura (Borderless)** (obrigatório para captura leve em 720p sem tela preta).
 4. Dê duplo clique em **`testar_jarvis.bat`** para validar CPU, monitores + recorte do minimapa (`debug_minimap.jpg`), voz Live e simulação.
 5. Antes de puxar fila, dê duplo clique em **`iniciar_jarvis.bat`** e deixe o terminal minimizado (ou no segundo monitor!).
+6. Sempre que sair uma atualização nova, basta dar duplo clique em **`atualizar.bat`** — ele baixa a última versão do GitHub em ~3 segundos preservando seu `.env` e `.venv`.
 
 ---
 
