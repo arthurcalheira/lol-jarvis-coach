@@ -1,4 +1,4 @@
-"""Interface de linha de comando do LoL Jarvis Coach v3.1."""
+"""Interface de linha de comando do LoL Jarvis Coach v4.0."""
 
 from __future__ import annotations
 
@@ -10,18 +10,75 @@ from . import __version__
 from .audio_in import PushToTalkRecorder
 from .brain import GeminiBrain
 from .coach import JarvisCoach
-from .config import load_config
+from .config import Config, load_config
+from .ddragon import DataDragonClient
 from .live_brain import GeminiLiveSession
+from .minimap_calibration import MIN_CALIBRATION_SCORE, MinimapCalibrator
 from .screen import ScreenCapturer
 from .simulator import run_local_benchmark, run_simulation
 from .voice import CURATED_JARVIS_VOICES, JarvisSpeaker, list_gemini_ptbr_voices
-from .window_focus import enable_windows_dpi_awareness
+from .window_focus import enable_windows_dpi_awareness, get_lol_window_rect
+
+
+def _test_capture(config: Config) -> int:
+    """Confere se o Jarvis enxerga o jogo no modo de tela atual e quanto isso custa."""
+    enable_windows_dpi_awareness()
+    cap = ScreenCapturer(
+        monitor_index=config.monitor_index,
+        minimap_side=config.minimap_side,
+        minimap_ratio=config.minimap_ratio,
+        lane_max_width=config.lane_max_width,
+        backend=config.capture_backend,
+    )
+    try:
+        if get_lol_window_rect() is not None:
+            print("LoL aberto! Volte para o jogo AGORA (Alt+Tab). Tiro as fotos em 8 segundos...")
+            time.sleep(8.0)
+        for line in cap.describe_capture_target():
+            print(line)
+        # Em tela preta, a troca de método leva algumas tentativas (igual durante a partida)
+        for _ in range(5):
+            if cap.capture_minimap_image() is not None:
+                break
+            time.sleep(0.5)
+        problem = cap.last_problem
+        saved = cap.save_debug_images(config.base_dir)
+        if saved is None:
+            print(f"[ERRO] A tela não foi capturada: {cap.last_problem or problem or 'sem imagem'}")
+            print("Se o LoL está em Tela Cheia, troque para Sem Moldura (Vídeo -> Modo de Janela).")
+            return 1
+        times = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            cap.capture_minimap_image()
+            times.append((time.perf_counter() - t0) * 1000.0)
+            time.sleep(0.05)
+        method = "Tela Cheia (DXGI)" if cap.active_backend == "dxgi" else "Janela/Sem Moldura (GDI)"
+        print(f"Captura OK! Método: {method} | foto do minimapa: {sorted(times)[5]:.1f} ms")
+
+        map_image = DataDragonClient(cache_dir=config.ddragon_cache_dir).get_map_image()
+        if map_image is not None:
+            calibrator = MinimapCalibrator(map_image)
+            corners = ((side, cap.capture_corner(side)) for side in ("right", "left"))
+            found = [f for side, img in corners if img is not None and (f := calibrator.locate(img, side))]
+            score, box = max(found, key=lambda f: f[0]) if found else (0.0, None)
+            if box is not None and score >= MIN_CALIBRATION_SCORE:
+                cap.set_minimap_box(box)
+                saved = cap.save_debug_images(config.base_dir) or saved
+                side_pt = "direito" if box.side == "right" else "esquerdo"
+                print(f"Minimapa encontrado: {box.ratio:.3f} da altura, lado {side_pt} (certeza {score:.2f}).")
+            else:
+                print(f"Minimapa não reconhecido (certeza {score:.2f}). Normal se nenhuma partida está aberta.")
+        print(f"Confira as imagens:\n- Tela: {saved[0]}\n- Minimapa: {saved[1]}")
+        return 0
+    finally:
+        cap.close()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jarvis_coach",
-        description="LoL Jarvis Coach v3.1 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
+        description="LoL Jarvis Coach v4.0 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
     )
     parser.add_argument("--version", action="version", version=f"lol-jarvis-coach {__version__}")
     parser.add_argument("--env", default=None, help="Caminho alternativo para o arquivo .env")
@@ -40,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--test-capture",
         action="store_true",
-        help="Lista monitores, tira um print 720p do monitor principal/janela do LoL e salva debug_lane.jpg + debug_minimap.jpg",
+        help="Testa a captura (inclusive em Tela Cheia), mede ms por foto e acha o tamanho do minimapa",
     )
     parser.add_argument(
         "--test-mic",
@@ -140,27 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             session.close()
 
     if args.test_capture:
-        enable_windows_dpi_awareness()
-        cap = ScreenCapturer(
-            monitor_index=config.monitor_index,
-            minimap_side=config.minimap_side,
-            minimap_ratio=config.minimap_ratio,
-            lane_max_width=config.lane_max_width,
-        )
-        try:
-            print("Monitores detectados:")
-            for line in cap.describe_capture_target():
-                print(line)
-            saved = cap.save_debug_images(config.base_dir)
-        finally:
-            cap.close()
-        if saved is None:
-            print("[ERRO] Não foi possível capturar a tela. Verifique se 'mss' e 'Pillow' estão instalados.")
-            return 1
-        lane_path, minimap_path = saved
-        print(f"Captura 720p salva com sucesso!\n- Lane: {lane_path}\n- Minimapa: {minimap_path}")
-        print("Abra debug_minimap.jpg com o LoL em Sem Moldura para conferir se o minimapa ficou certinho.")
-        return 0
+        return _test_capture(config)
 
     if args.test_mic:
         if not config.has_valid_api_key:

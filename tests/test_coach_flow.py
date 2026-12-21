@@ -1,0 +1,371 @@
+"""Fluxo do JarvisCoach com uma partida falsa: quando fala, quando cala e o que lembra."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from PIL import Image
+
+from jarvis_coach.brain import CoachDecision
+from jarvis_coach.coach import JarvisCoach
+from jarvis_coach.config import Config
+from jarvis_coach.live_api import parse_allgamedata
+from jarvis_coach.minimap_calibration import MinimapBox
+from jarvis_coach.minimap_tracker import MinimapAlert
+from jarvis_coach.simulator import _build_payload
+from jarvis_coach.triggers import CoachTrigger
+from jarvis_coach.voice import JarvisSpeaker
+
+
+class _FakeSpeaker:
+    def __init__(self) -> None:
+        self.said: list[str] = []
+        self.is_speaking = False
+
+    def speak(self, text, interrupt=False, cache_key=None, ttl_s=None) -> None:
+        self.said.append(text)
+
+    def interrupt(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeLive:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+        self.synced: list[str] = []
+        self.fresh = 0
+        self.wakes = 0
+        self.interrupts = 0
+        self.is_connected = True
+        self.is_standby = False
+        self.is_busy = False
+        self.is_answering_player = False
+        self.fatal_error = None
+
+    def prompt_speech(self, text, capture=None, for_player=False) -> bool:
+        self.prompts.append(text)
+        return True
+
+    def sync_idle_context(self, text) -> bool:
+        self.synced.append(text)
+        return True
+
+    def start_fresh(self) -> bool:
+        self.fresh += 1
+        return True
+
+    def wake_up(self) -> bool:
+        self.wakes += 1
+        return True
+
+    def interrupt(self) -> None:
+        self.interrupts += 1
+
+    def close(self) -> None:
+        pass
+
+
+class TestCoachFlow(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = Config(
+            gemini_api_key="AIzaFake",
+            coach_mode="helium",
+            enable_vision=False,
+            enable_beep=False,
+            save_postgame_report=False,
+            base_dir=Path(tmp.name),
+        )
+        with mock.patch("jarvis_coach.coach.JarvisSpeaker", lambda _cfg: _FakeSpeaker()):
+            self.coach = JarvisCoach(config)
+        self.addCleanup(self.coach.screen.close)
+        self.speaker: _FakeSpeaker = self.coach.speaker  # type: ignore[assignment]
+        self.logs: list[tuple[str, str]] = []
+        self.coach._log = lambda tag, msg: self.logs.append((tag, msg))  # type: ignore[method-assign]
+        self.brain_calls: list[dict] = []
+        self.coach.brain.proactive_check = self._proactive  # type: ignore[method-assign]
+
+    def _proactive(self, **kwargs) -> CoachDecision:
+        self.brain_calls.append(kwargs)
+        return CoachDecision(speak=True, text="Agrupa pro Dragão.")
+
+    def _snap(self, t: float, events=None, dead: bool = False, hp: float = 700):
+        payload = _build_payload(t, 9, 300, hp, 1000, 80, (1, 1, 0), events=events)
+        payload["allPlayers"][0]["isDead"] = dead
+        snap = parse_allgamedata(payload)
+        assert snap is not None
+        return snap
+
+    def _start(self, t: float = 600.0):
+        snap = self._snap(t)
+        self.coach._handle_active_snapshot(snap)
+        self._wait_idle()
+        self.speaker.said.clear()
+        self.brain_calls.clear()
+        return snap
+
+    def _wait_idle(self) -> None:
+        deadline = time.monotonic() + 3.0
+        while self.coach._busy_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(self.coach._busy_lock.locked())
+
+    def _trigger(self, snap, kind="OBJECTIVE_SOON", force=False, vision=False) -> None:
+        self.coach._busy_lock.acquire()
+        self.coach._run_proactive_trigger(snap, CoachTrigger(kind, "teste", needs_vision=vision), force)
+
+    # --- Quando fala e quando cala -------------------------------------------------
+    def test_speaks_and_remembers_what_was_said(self) -> None:
+        snap = self._start()
+        self.coach.match_memory.note_player("09:58", "vou jogar de split")
+        self._trigger(snap)
+        self.assertEqual(self.speaker.said, ["Agrupa pro Dragão."])
+        self.assertIn("Agrupa pro Dragão.", self.coach.match_memory.render())
+        self.assertIn("vou jogar de split", self.brain_calls[0]["match_memory"])
+
+    def test_call_is_dropped_when_fight_starts_while_thinking(self) -> None:
+        snap = self._start()
+
+        def _slow_brain(**_kw):
+            self.coach.triggers.combat.in_combat = lambda _now: True  # a luta começou no meio
+            return CoachDecision(speak=True, text="Congela a wave.")
+
+        self.coach.brain.proactive_check = _slow_brain  # type: ignore[method-assign]
+        self._trigger(snap)
+        self.assertEqual(self.speaker.said, [])
+
+    def test_call_is_dropped_when_player_died_muted_or_asked_something(self) -> None:
+        for change in ("morreu", "mudo", "perguntou"):
+            with self.subTest(change):
+                snap = self._start()
+
+                def _brain(**_kw):
+                    if change == "morreu":
+                        self.coach._last_snapshot = self._snap(601.0, dead=True)
+                    elif change == "mudo":
+                        self.coach._proactive_muted = True
+                    else:
+                        self.coach._last_player_request_t = time.monotonic() + 0.001
+                    return CoachDecision(speak=True, text="Puxa a wave.")
+
+                self.coach.brain.proactive_check = _brain  # type: ignore[method-assign]
+                self._trigger(snap)
+                self.assertEqual(self.speaker.said, [])
+                self.coach._proactive_muted = False
+                self.coach._last_player_request_t = 0.0
+                self.coach._last_snapshot = snap
+
+    def test_player_request_that_fails_is_spoken_as_failure(self) -> None:
+        snap = self._start()
+        self.coach.brain.proactive_check = mock.Mock(side_effect=RuntimeError("503"))  # type: ignore[method-assign]
+        self._trigger(snap, kind="MANUAL_INSPECT", force=True)
+        self.assertEqual(len(self.speaker.said), 1)
+        self.assertIn("Não consegui responder", self.speaker.said[0])
+        # Já um aviso proativo que falha fica quieto
+        self.speaker.said.clear()
+        self._trigger(snap)
+        self.assertEqual(self.speaker.said, [])
+
+    def test_engine_keeps_state_while_muted(self) -> None:
+        self._start()
+        self.coach._proactive_muted = True
+        dragon = {"EventID": 7, "EventName": "DragonKill", "EventTime": 700.0, "KillerName": "InimigoJG", "DragonType": "Fire"}
+        self.coach._handle_active_snapshot(self._snap(705.0, events=[dragon]))
+        self.assertEqual(self.speaker.said, [])
+        self.assertIn("Dragão Infernal dos inimigos", self.coach.match_memory.render())
+
+    def test_minimap_alert_rules(self) -> None:
+        self._start()
+        self.assertTrue(self.coach._can_minimap_alert("alta"))
+        self.coach.triggers.combat.in_combat = lambda _now: True
+        self.assertFalse(self.coach._can_minimap_alert("normal"))
+        self.assertTrue(self.coach._can_minimap_alert("alta"))
+        # Nem gank corta a resposta que o jogador pediu
+        self.coach._last_player_request_t = time.monotonic()
+        self.speaker.is_speaking = True
+        self.assertFalse(self.coach._can_minimap_alert("alta"))
+        self.speaker.is_speaking = False
+        self.coach._proactive_muted = True
+        self.assertFalse(self.coach._can_minimap_alert("alta"))
+
+    def test_minimap_alert_counts_for_antispam_and_memory(self) -> None:
+        self._start()
+        now = self.coach._game_now()
+        self.coach._dispatch_minimap_alert(MinimapAlert("Lee Sin", "jungler", "RIVER_TOP", "alta", "Lee Sin vindo pro Mid.", now))
+        self.assertEqual(self.speaker.said, ["Lee Sin vindo pro Mid."])
+        self.assertFalse(self.coach.triggers.can_speak(now + 5))
+        self.assertIn("Lee Sin vindo pro Mid.", self.coach.match_memory.render())
+
+    def test_minimap_slows_down_after_lane_phase(self) -> None:
+        self._start(300.0)
+        self.assertAlmostEqual(self.coach._minimap_step_s(), 0.5)
+        self.coach._handle_active_snapshot(self._snap(1800.0))
+        self.assertAlmostEqual(self.coach._minimap_step_s(), 1.0)
+
+    def test_blind_screen_is_reported_once_by_voice(self) -> None:
+        self._start()
+        self.coach._last_capture_ok_t = time.monotonic() - 30
+        self.coach._warn_if_blind(time.monotonic())
+        self.coach._warn_if_blind(time.monotonic())
+        self.assertEqual(len(self.speaker.said), 1)
+        self.assertIn("ver sua tela", self.speaker.said[0])
+
+    # --- Ciclo da partida ----------------------------------------------------------
+    def test_api_hiccup_does_not_erase_match(self) -> None:
+        self._start()
+        self.coach.match_memory.note_player("10:00", "vou de build tanque")
+        for _ in range(10):
+            self.coach._handle_no_snapshot()
+        self.assertTrue(self.coach._in_match)
+        self.assertIn("build tanque", self.coach.match_memory.render())
+        self.coach._last_snapshot_at -= 60
+        self.coach._handle_no_snapshot()
+        self.assertFalse(self.coach._in_match)
+
+    def test_next_match_is_accepted_even_if_pc_loads_late(self) -> None:
+        self._start()
+        end = {"EventID": 9, "EventName": "GameEnd", "EventTime": 1500.0, "Result": "Win"}
+        self.coach._handle_active_snapshot(self._snap(1500.0, events=[end]))
+        self.assertFalse(self.coach._in_match)
+        self.coach._handle_active_snapshot(self._snap(1503.0, events=[end]))
+        self.assertFalse(self.coach._in_match)  # tela de vitória da mesma partida
+        self.coach._handle_active_snapshot(self._snap(70.0))
+        self.assertTrue(self.coach._in_match)
+
+    def test_loop_survives_unexpected_error(self) -> None:
+        self.coach.config = Config(gemini_api_key="AIzaFake", coach_mode="helium", poll_interval_s=0.01)
+        calls = []
+
+        def _poll() -> None:
+            calls.append(1)
+            if len(calls) >= 3:
+                self.coach._stop_event.set()
+            raise ValueError("dado estranho")
+
+        self.coach._poll_once = _poll  # type: ignore[method-assign]
+        self.coach.ddragon = SimpleNamespace(preload_all=lambda: None)
+        self.coach.vad_listener = SimpleNamespace(stop=lambda: None)
+        with mock.patch("builtins.print"):
+            self.coach.run()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sum("dado estranho" in m for _t, m in self.logs), 1)
+
+    # --- Modo Live -----------------------------------------------------------------
+    def test_live_match_start_sync_and_seed(self) -> None:
+        live = _FakeLive()
+        self.coach.live_session = live  # type: ignore[assignment]
+        self.coach._pregame_scouting_brief = "Yasuo: respeita o nível 2."
+        self._start(200.0)
+        self.assertEqual((live.wakes, live.fresh), (1, 0))
+        self.assertIn("Yasuo", live.synced[0])
+
+        kill = {"EventID": 4, "EventName": "ChampionKill", "EventTime": 230.0, "KillerName": "InimigoMid", "VictimName": self.coach._last_snapshot.me.game_name, "Assisters": []}
+        self.coach._last_live_sync_t = time.monotonic() - 100
+        self.coach.triggers.evaluate = lambda _s, can_speak=True: None  # type: ignore[method-assign]
+        self.coach._handle_active_snapshot(self._snap(260.0, events=[kill]))
+        self.assertIn("MORREU para Yasuo", live.synced[-1])
+        self.assertNotIn("INTELIGÊNCIA TÁTICA", live.synced[-1])  # telemetria enxuta
+
+        seed = self.coach._live_context_seed()
+        self.assertIn("MORREU para Yasuo", seed)
+        self.assertIn("não responda agora", seed)
+        self.assertIn("MORREU para Yasuo", self.coach._tool_get_history({}))
+
+        self.coach._finish_match()
+        self.assertEqual(self.coach._live_context_seed(), "")
+        self.coach._handle_active_snapshot(self._snap(5.0))
+        self.assertEqual(live.fresh, 1)
+        self.assertNotIn("MORREU", self.coach.match_memory.render())
+
+    def test_live_periodic_checks_pass_through_silent_triage(self) -> None:
+        live = _FakeLive()
+        self.coach.live_session = live  # type: ignore[assignment]
+        snap = self._start()
+        live.prompts.clear()
+        self.coach.brain.proactive_check = lambda **_k: CoachDecision(speak=False, text="")  # type: ignore[method-assign]
+        for kind in ("WAVE_CHECK", "MACRO_CHECK"):
+            self._trigger(snap, kind=kind)
+        self.assertEqual(live.prompts, [])
+        self._trigger(snap, kind="OBJECTIVE_SOON")
+        self.assertEqual(len(live.prompts), 1)
+
+    def test_tool_handlers_match_declarations(self) -> None:
+        from jarvis_coach.live_brain import LIVE_SYSTEM_PROMPT_TEMPLATE, build_live_tool_declarations
+
+        names = {d["name"] for d in build_live_tool_declarations()}
+        self.assertEqual(names, set(self.coach._build_live_tool_handlers()))
+        for name in names:
+            self.assertIn(name, LIVE_SYSTEM_PROMPT_TEMPLATE)
+
+    def test_minimap_calibration_result_is_applied(self) -> None:
+        box = MinimapBox(0.29, 0.0, "left")
+        self.coach.ddragon.get_map_image = lambda: Image.new("RGB", (8, 8))  # type: ignore[method-assign]
+        self.coach.screen.capture_corner = lambda _side: Image.new("RGB", (8, 8))  # type: ignore[method-assign]
+        fake = SimpleNamespace(locate=lambda _img, side: (0.8, box) if side == "left" else (0.1, MinimapBox(0.2)))
+        with mock.patch("jarvis_coach.coach.MinimapCalibrator", lambda _m: fake):
+            self.assertTrue(self.coach._calibrate_minimap(last_try=False))
+        self.assertEqual(self.coach.screen.minimap_box, box)
+        weak = SimpleNamespace(locate=lambda _img, side: (0.2, MinimapBox(0.15)))
+        with mock.patch("jarvis_coach.coach.MinimapCalibrator", lambda _m: weak):
+            self.assertFalse(self.coach._calibrate_minimap(last_try=True))
+        self.assertEqual(self.coach.screen.minimap_box, box)
+
+
+class TestSpeakerRobustness(unittest.TestCase):
+    def _speaker(self) -> JarvisSpeaker:
+        speaker = JarvisSpeaker(Config(gemini_api_key="", tts_engine="edge", enable_beep=False))
+        self.addCleanup(speaker.close)
+        self.played: list[str] = []
+        speaker._play_mp3_in_memory = lambda data: self.played.append(data.decode()) or True  # type: ignore
+        return speaker
+
+    def test_worker_survives_synthesis_error_and_drops_expired(self) -> None:
+        speaker = self._speaker()
+
+        def _resolve(job):
+            if job.text == "quebra":
+                raise OSError("disco cheio")
+            if job.text == "lenta":
+                time.sleep(0.08)
+            return job.text.encode(), None
+
+        speaker._resolve_mp3_bytes = _resolve  # type: ignore[method-assign]
+        with mock.patch("builtins.print"):
+            speaker.speak("quebra")
+            speaker.speak("lenta", ttl_s=0.03)
+            speaker.speak("depois")
+            self.assertTrue(speaker.is_speaking)  # na fila já conta como ocupado
+            speaker.wait_idle(3.0)
+        self.assertEqual(self.played, ["depois"])
+        self.assertFalse(speaker.is_speaking)
+
+    def test_interrupt_clears_queue(self) -> None:
+        speaker = self._speaker()
+        gate = threading.Event()
+
+        def _resolve(job):
+            gate.wait(2)
+            return job.text.encode(), None
+
+        speaker._resolve_mp3_bytes = _resolve  # type: ignore[method-assign]
+        speaker.speak("a")
+        speaker.speak("b")
+        time.sleep(0.05)
+        speaker.speak("nova", interrupt=True)
+        gate.set()
+        speaker.wait_idle(3.0)
+        self.assertEqual(self.played, ["nova"])
+
+
+if __name__ == "__main__":
+    unittest.main()

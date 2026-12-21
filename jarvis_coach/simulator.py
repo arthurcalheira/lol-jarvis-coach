@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+import sys
 import time
 from typing import Any
 
@@ -11,6 +13,7 @@ from .audio_in import compute_pcm16_rms
 from .brain import GeminiBrain
 from .config import Config
 from .live_api import parse_allgamedata
+from .match_memory import MatchMemory
 from .mid_knowledge import analyze_matchup_and_threats
 from .minimap_tracker import MinimapTracker
 from .screen import crop_and_encode
@@ -125,6 +128,62 @@ def _build_payload(
     }
 
 
+def _process_memory_mb() -> float:
+    """RAM ocupada por este processo (só o Jarvis; não olha nenhum outro programa)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                    (name, ctypes.c_size_t)
+                    for name in (
+                        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                    )
+                ]
+
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(counters)
+            kernel32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return 0.0
+            return counters.WorkingSetSize / 1048576.0
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            return int(fh.read().split()[1]) * 4096 / 1048576.0
+    except Exception:
+        return 0.0
+
+
+def _crowded_minimap() -> tuple[Image.Image, dict[str, Image.Image]]:
+    """Pior caso realista: 5 inimigos agrupados no Mid, com minions e aliados por perto."""
+    rnd = random.Random(3)
+    mini = Image.new("RGB", (158, 158), (24, 34, 28))
+    draw = ImageDraw.Draw(mini)
+    icons: dict[str, Image.Image] = {}
+    # Encostados, mas sem um cobrir o outro: cada um precisa ser identificado (é isso que custa)
+    spots = [(62, 62), (80, 66), (98, 60), (70, 82), (92, 80), (52, 80), (84, 98), (106, 92)]
+    for i, (x, y) in enumerate(spots):
+        icon = Image.new("RGB", (48, 48), tuple(rnd.randrange(20, 230) for _ in range(3)))
+        dr = ImageDraw.Draw(icon)
+        for _ in range(6):
+            px, py = rnd.randrange(40), rnd.randrange(40)
+            dr.ellipse([px, py, px + rnd.randrange(8, 24), py + rnd.randrange(8, 24)], fill=tuple(rnd.randrange(256) for _ in range(3)))
+        enemy = i < 5
+        draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=(235, 32, 32) if enemy else (40, 120, 235))
+        mask = Image.new("L", (15, 15), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, 14, 14], fill=255)
+        mini.paste(icon.resize((15, 15), Image.Resampling.BILINEAR), (x - 7, y - 7), mask)
+        if enemy:
+            icons[f"Inimigo {i + 1}"] = icon
+    for i in range(12):
+        draw.ellipse([90 + 3 * i, 66 - 3 * i, 93 + 3 * i, 69 - 3 * i], fill=(225, 35, 35))
+    return mini, icons
+
+
 def run_local_benchmark() -> dict[str, float]:
     """Mede o custo real de CPU local (ms/operação) no seu PC sem precisar de API nem LoL."""
     # 1. Benchmark de compressão 720p (2 quadros + minimapa)
@@ -163,6 +222,16 @@ def run_local_benchmark() -> dict[str, float]:
         tracker.detect_frame(mini, {"Lee Sin"}, my_team="ORDER")
     minimap_ms = (time.perf_counter() - t0) * 1000.0 / n_mm
 
+    crowded, icons = _crowded_minimap()
+    tracker = MinimapTracker()
+    for name, champ_icon in icons.items():
+        tracker.register_enemy_icon(name, champ_icon)
+    tracker.assume_icon_radius(9.5 / crowded.width)  # em jogo ele aprende isso nos primeiros minutos
+    t0 = time.perf_counter()
+    for _ in range(n_mm):
+        tracker.detect_frame(crowded, set(icons), my_team="ORDER")
+    crowded_ms = (time.perf_counter() - t0) * 1000.0 / n_mm
+
     # 3. Benchmark do VAD por energia RMS (bloco de 64 ms a 16 kHz)
     pcm_block = (b"\x10\x02" * 1024)
     t0 = time.perf_counter()
@@ -187,7 +256,7 @@ def run_local_benchmark() -> dict[str, float]:
     mid_iq_ms = (time.perf_counter() - t0) * 1000.0 / n_api
 
     cpu_pct_est = (
-        (minimap_ms * 2.0)  # 2 FPS minimapa
+        max(minimap_ms * 2.0, crowded_ms)  # 2 fotos/s nas rotas; 1 foto/s depois, contando teamfight eterna
         + (encode_ms / 35.0)  # 1 check-in 720p a cada 35s
         + (vad_ms * 15.6)  # 15.6 blocos/s de 64 ms (quando Mãos-Livres ligado)
         + ((parse_ms + mid_iq_ms) / 1.5)  # 1 poll API a cada 1.5s
@@ -198,6 +267,8 @@ def run_local_benchmark() -> dict[str, float]:
         "lane_kb": round(len(cap.lane_jpeg) / 1024.0, 1) if cap else 0.0,
         "minimap_kb": round(len(cap.minimap_jpeg) / 1024.0, 1) if cap else 0.0,
         "minimap_2fps_ms": round(minimap_ms, 2),
+        "minimap_crowded_ms": round(crowded_ms, 2),
+        "ram_mb": round(_process_memory_mb(), 1),
         "vad_block_ms": round(vad_ms, 3),
         "api_parse_ms": round(parse_ms, 3),
         "mid_iq_ms": round(mid_iq_ms, 3),
@@ -206,24 +277,31 @@ def run_local_benchmark() -> dict[str, float]:
 
     print("=== BENCHMARK LOCAL DE DESEMPENHO (0% IA local) ===")
     print(f"  Codificação 720p (2 quadros + minimapa): {results['encode_720p_pair_ms']:.2f} ms  ({results['lane_kb']} KB + {results['minimap_kb']} KB)")
-    print(f"  Rastreador do minimapa (por quadro)    : {results['minimap_2fps_ms']:.2f} ms  (a 2 FPS = {results['minimap_2fps_ms']*2:.1f} ms/s)")
+    print(f"  Rastreador do minimapa (por foto, 2/s) : {results['minimap_2fps_ms']:.2f} ms  (5 inimigos colados: {results['minimap_crowded_ms']:.2f} ms, 1/s)")
     print(f"  VAD Mãos-Livres (bloco de 64 ms)       : {results['vad_block_ms']:.3f} ms")
     print(f"  Parser Live API + Motor Mid Challenger : {results['api_parse_ms']:.3f} ms + {results['mid_iq_ms']:.3f} ms")
-    print(f"  Uso estimado total em 1 núcleo de CPU  : ~{results['est_single_core_cpu_pct']:.2f}% (praticamente 0 FPS perdidos!)")
+    print(f"  Uso estimado total em 1 núcleo de CPU  : até ~{results['est_single_core_cpu_pct']:.2f}% (sem contar a foto da tela)")
+    print(f"  RAM deste teste                        : {results['ram_mb']:.0f} MB (em jogo soma ~65 MB de voz e conexão)")
+    print("  O custo da foto da tela no seu PC aparece no --test-capture.")
     return results
 
 
 def run_simulation(config: Config, speak: bool = True) -> None:
-    """Executa 4 momentos clássicos de uma partida Mid usando a pool principal do jogador."""
+    """Executa momentos clássicos (do nível 1 ao late game) de uma partida Mid usando a pool principal do jogador."""
     if not config.has_valid_api_key:
         print("[ERRO] Configure GEMINI_API_KEY no arquivo .env para rodar a simulação.")
         return
 
     my_champ = config.main_champion or "Irelia"
     engine = TriggerEngine(config)
+    memory = MatchMemory()
     brain = GeminiBrain(config)
     speaker = JarvisSpeaker(config) if speak else None
 
+    towers = [
+        {"EventID": 1, "EventName": "TurretKilled", "EventTime": 900.0, "KillerName": "Arthur", "TurretKilled": "Turret_T2_C_05_A", "Assisters": []},
+        {"EventID": 2, "EventName": "DragonKill", "EventTime": 1300.0, "KillerName": "InimigoJG", "DragonType": "Fire", "Assisters": []},
+    ]
     scenarios = [
         (
             "Início da partida (00:30)",
@@ -257,6 +335,14 @@ def run_simulation(config: Config, speak: bool = True) -> None:
                 my_champion=my_champ,
             ),
         ),
+        (
+            "Mid game: Barão nascendo, rotas acabaram (24:20)",
+            _build_payload(1460.0, my_level=14, my_gold=800, my_hp=1900, my_max_hp=2200, my_cs=190, my_kda=(4, 3, 5), my_champion=my_champ, events=towers),
+        ),
+        (
+            "Late game sem objetivo iminente (36:00)",
+            _build_payload(2160.0, my_level=18, my_gold=900, my_hp=2600, my_max_hp=2700, my_cs=290, my_kda=(7, 5, 9), my_champion=my_champ, events=towers),
+        ),
     ]
 
     print(f"=== SIMULAÇÃO MID ({my_champ} vs Yasuo | Lee Sin JG) ===\n")
@@ -264,6 +350,7 @@ def run_simulation(config: Config, speak: bool = True) -> None:
         for title, payload in scenarios:
             snap = parse_allgamedata(payload, preferred_role="MID")
             assert snap is not None
+            memory.observe(snap)
             trigger = engine.evaluate(snap)
             print(f"Cenário: {title} -> Gatilho: {trigger.kind if trigger else 'nenhum'}")
             if trigger is None:
@@ -271,7 +358,7 @@ def run_simulation(config: Config, speak: bool = True) -> None:
             obj_text = engine.objectives.summary_text(snap.game_time_s)
             t0 = time.monotonic()
             try:
-                decision = brain.proactive_check(snap, trigger, obj_text, capture=None, force_speak=False)
+                decision = brain.proactive_check(snap, trigger, obj_text, capture=None, match_memory=memory.render(), force_speak=False)
             except Exception as exc:
                 print(f"  [AVISO] Falha temporária na API do Gemini: {exc}\n")
                 continue
@@ -283,6 +370,7 @@ def run_simulation(config: Config, speak: bool = True) -> None:
             )
             if decision.speak:
                 engine.mark_spoken(snap.game_time_s)
+                memory.note_jarvis(snap.clock, decision.text)
                 if speaker is not None:
                     speaker.speak(decision.text)
                     speaker.wait_idle(timeout_s=15.0)

@@ -231,10 +231,6 @@ class GameSnapshot:
         return self.game_mode.upper() in {"CLASSIC", "SWIFTPLAY", "PRACTICETOOL", "TUTORIAL_MODULE_1"}
 
     @property
-    def enemy_team(self) -> str:
-        return "CHAOS" if self.me.team == "ORDER" else "ORDER"
-
-    @property
     def allies_alive(self) -> int:
         return sum(1 for p in self.allies if not p.is_dead)
 

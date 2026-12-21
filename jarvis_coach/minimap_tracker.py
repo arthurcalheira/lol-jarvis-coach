@@ -199,28 +199,39 @@ def _circle_offsets(radius: float) -> tuple[tuple[int, int], ...]:
 def _rings_inside_blob(pixels: list[int], radius: float, max_rings: int) -> list[tuple[int, int]]:
     """Acha círculos de raio conhecido dentro de uma mancha vermelha (votação tipo Hough).
 
-    É o que separa o campeão dos minions encostados nele e dois inimigos colados.
+    É o que separa o campeão dos minions encostados nele e dois inimigos colados. É também a parte
+    mais cara do rastreador, por isso: grade com borda de folga (dispensa checar limites) e, a cada
+    círculo achado, só desconta os votos dos pixels dele em vez de contar tudo de novo.
     """
-    offsets = _circle_offsets(radius)
-    needed = 0.50 * len(offsets)
-    remaining = set(pixels)
+    pad = int(math.ceil(radius)) + 1
+    width = GRID_SIZE + 2 * pad
+    circle = _circle_offsets(radius)
+    steps = [y * width + x for x, y in circle]
+    needed = 0.50 * len(circle)
+    remaining = [(p // GRID_SIZE + pad) * width + p % GRID_SIZE + pad for p in pixels]
+    votes = [0] * (width * width)
+    for cur in remaining:
+        for step in steps:
+            votes[cur + step] += 1
+
     centers: list[tuple[int, int]] = []
+    reach_sq = (radius + 1.3) ** 2
     while len(centers) < max_rings and len(remaining) >= needed:
-        votes: dict[int, int] = {}
-        for cur in remaining:
-            cy, cx = divmod(cur, GRID_SIZE)
-            for ox, oy in offsets:
-                x, y = cx + ox, cy + oy
-                if 0 <= x < GRID_SIZE and 0 <= y < GRID_SIZE:
-                    key = y * GRID_SIZE + x
-                    votes[key] = votes.get(key, 0) + 1
-        best, count = max(votes.items(), key=itemgetter(1))
+        count = max(votes)
         if count < needed:
             break
-        cy, cx = divmod(best, GRID_SIZE)
-        centers.append((cx, cy))
-        reach = radius + 1.3
-        remaining = {p for p in remaining if math.hypot(p % GRID_SIZE - cx, p // GRID_SIZE - cy) > reach}
+        cy, cx = divmod(votes.index(count), width)
+        centers.append((min(GRID_SIZE - 1, max(0, cx - pad)), min(GRID_SIZE - 1, max(0, cy - pad))))
+        kept: list[int] = []
+        for cur in remaining:
+            if (cur % width - cx) ** 2 + (cur // width - cy) ** 2 > reach_sq:
+                kept.append(cur)
+            else:
+                for step in steps:
+                    votes[cur + step] -= 1
+        if len(kept) == len(remaining):
+            break
+        remaining = kept
     return centers
 
 
@@ -396,6 +407,10 @@ class MinimapTracker:
     @property
     def registered_champions(self) -> set[str]:
         return set(self._templates.keys())
+
+    def assume_icon_radius(self, radius_norm: float) -> None:
+        """Informa o tamanho do ícone sem precisar aprendê-lo (benchmark e testes)."""
+        self._radii.extend([radius_norm] * 5)
 
     @property
     def known_radius(self) -> float:

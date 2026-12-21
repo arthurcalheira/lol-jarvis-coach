@@ -15,6 +15,7 @@ from PIL import Image, ImageChops, ImageFilter
 
 from .minimap_tracker import cosine_ncc, normalize_vector
 
+MIN_CALIBRATION_SCORE = 0.42  # sem minimapa na tela o encaixe fica abaixo de ~0,15; com ele, acima de ~0,6
 SEARCH_RATIO = 0.42  # canto da tela analisado, em fração da altura
 MIN_RATIO, MAX_RATIO = 0.13, 0.40
 _SIZE = 40

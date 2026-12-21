@@ -1,4 +1,4 @@
-"""Orquestrador principal v3.0 do LoL Jarvis Coach.
+"""Orquestrador principal do LoL Jarvis Coach.
 
 Une todas as camadas otimizadas para Windows 11 sem GPU dedicada (720p):
 - Modo `live` (padrão): `gemini-live-1` GA (~0,4s TTFA, áudio nativo, barge-in real, ferramentas
@@ -31,7 +31,7 @@ from .live_api import GameSnapshot, LiveClientAPI
 from .live_brain import GeminiLiveSession
 from .match_memory import MatchMemory
 from .mid_knowledge import analyze_draft_for_pool
-from .minimap_calibration import MinimapCalibrator
+from .minimap_calibration import MIN_CALIBRATION_SCORE, MinimapCalibrator
 from .minimap_tracker import ZONE_AT_PT, MinimapAlert, MinimapDetection, MinimapTracker
 from .prompts import build_match_context
 from .screen import ScreenCapture, ScreenCapturer
@@ -477,10 +477,11 @@ class JarvisCoach:
         self._last_draft = None
 
         if self._match_finished_guard:
-            if snap.game_time_s < 15.0 and not any(ev.name == "GameEnd" for ev in snap.events):
-                self._match_finished_guard = False
-            else:
+            # A partida encerrada sempre traz o GameEnd; sem ele, é outra. (Não dá para exigir relógio
+            # perto de zero: em PC fraco o jogo termina de carregar com a partida já andando.)
+            if any(ev.name == "GameEnd" for ev in snap.events):
                 return
+            self._match_finished_guard = False
 
         self._last_snapshot = snap
         self._last_snapshot_at = time.monotonic()
@@ -571,8 +572,6 @@ class JarvisCoach:
             calibration_tries = 12 if self.config.minimap_auto_size and snap.is_summoners_rift else 0
             next_calibration = 0.0
             announced = False
-            step_s = 1.0 / max(0.5, self.config.minimap_fps)
-
             while self._in_match and not match_stop.is_set() and not self._stop_event.is_set():
                 t0 = time.monotonic()
                 try:
@@ -591,14 +590,23 @@ class JarvisCoach:
                                 calibration_tries = 0
                         if self.minimap_tracker.registered_champions:
                             self._track_minimap_frame()
+                    else:
+                        self._last_capture_ok_t = t0  # Alt-Tab não é "tela cega"
                 except Exception as exc:
                     if t0 - self._last_loop_error_t > 30.0:
                         self._last_loop_error_t = t0
                         self._log("AVISO", f"Erro no rastreador do minimapa (seguindo): {type(exc).__name__}: {exc}")
-                match_stop.wait(timeout=max(0.05, step_s - (time.monotonic() - t0)))
+                match_stop.wait(timeout=max(0.05, self._minimap_step_s() - (time.monotonic() - t0)))
 
         self._minimap_thread = threading.Thread(target=_bootstrap_and_loop, name="jarvis-minimap", daemon=True)
         self._minimap_thread.start()
+
+    def _minimap_step_s(self) -> float:
+        """Intervalo entre fotos do minimapa. O ritmo cheio só serve para medir gank na fase de rotas;
+        depois dela 1 foto por segundo basta, e alivia o PC justamente nas teamfights."""
+        fps = max(0.5, self.config.minimap_fps)
+        snap = self._last_snapshot
+        return 1.0 / (fps if snap is None or snap.phase == "early_lane" else min(1.0, fps))
 
     def _load_enemy_icon(self, champion: str, raw_name: str) -> bool:
         icon = self.ddragon.get_champion_icon(champion, raw_champion_name=raw_name)
@@ -617,7 +625,7 @@ class JarvisCoach:
             if result is not None:
                 found.append(result)
         score, box = max(found, key=lambda f: f[0]) if found else (0.0, None)
-        if box is not None and score >= 0.42:
+        if box is not None and score >= MIN_CALIBRATION_SCORE:
             self.screen.set_minimap_box(box)
             side_pt = "direito" if box.side == "right" else "esquerdo"
             self._log("MINIMAPA", f"Tamanho detectado: {box.ratio:.3f} da altura, lado {side_pt} (certeza {score:.2f}).")
@@ -681,6 +689,10 @@ class JarvisCoach:
             return False
         if self.live_session is not None and self.live_session.is_answering_player:
             return False
+        if time.monotonic() - self._last_player_request_t < 10.0 and (
+            self._busy_lock.locked() or self.speaker.is_speaking
+        ):
+            return False  # nem gank corta a resposta que o jogador pediu
         if priority == "alta":
             return True  # gank chegando vale mesmo trocando com o oponente
         now_s = self._game_now()
@@ -746,6 +758,8 @@ class JarvisCoach:
                     "Responda com 1 ou 2 frases curtas, cirúrgicas e diretas em PT-BR."
                 )
                 self.triggers.mark_spoken(snap.game_time_s)
+                if force_speak:
+                    self.live_session.interrupt()
                 self.live_session.prompt_speech(prompt, capture=capture, for_player=force_speak)
                 return
 
@@ -905,8 +919,10 @@ class JarvisCoach:
                     if reply:
                         if relay_to_live:
                             self._say_direct(reply, interrupt=True, for_player=True)
-                        else:
+                        elif self._voice_generation == generation:
                             self._record_jarvis_line(reply, tag="VOZ")
+                    elif not hands_free:
+                        self._say_failure()
                 except Exception as exc:
                     self._log("AVISO", f"Erro ao responder pergunta: {exc}")
                     if not hands_free:
@@ -938,7 +954,7 @@ class JarvisCoach:
         self._last_player_request_t = time.monotonic()
         # Se um check-in de rotina estiver no meio, ele desiste ao ver o pedido do jogador.
         if not self._busy_lock.acquire(timeout=4.0):
-            self._say_failure()
+            play_beep(300, 160, enabled=self.config.enable_beep)
             return
 
         play_beep(660, 45, enabled=self.config.enable_beep)

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
 import types as pytypes
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from jarvis_coach.audio_in import encode_pcm16_wav
 from jarvis_coach.config import Config
@@ -299,6 +301,154 @@ class TestLiveBrain(unittest.TestCase):
         finally:
             session.close()
 
+    # ------------------------------------------------------------------
+    # Memória ao reconectar, corte de fala e mensagens vencidas
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _audio_msg(data: bytes, text: str = "", done: bool = False):
+        return SimpleNamespace(
+            server_content=SimpleNamespace(
+                interrupted=False,
+                model_turn=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=data))]) if data else None,
+                input_transcription=None,
+                output_transcription=SimpleNamespace(text=text) if text else None,
+                turn_complete=done,
+            )
+        )
+
+    def _session(self, connections: list, **kwargs) -> GeminiLiveSession:
+        """`connections`: sessões (ou exceções) devolvidas a cada conexão, a última se repete."""
+        self.attempts = 0
+
+        def _connect(model, config):
+            obj = connections[min(self.attempts, len(connections) - 1)]
+            self.attempts += 1
+            return _FakeConnectCM(obj)
+
+        session = GeminiLiveSession(
+            config=Config(gemini_api_key="AIzaFake"),
+            client=SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=_connect))),
+            pcm_player=_FakePCMPlayer(),  # type: ignore[arg-type]
+            **kwargs,
+        )
+        self.addCleanup(session.close)
+        return session
+
+    def _wait(self, condition, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_fresh_connection_gets_match_memory_before_the_question(self) -> None:
+        order: list[str] = []
+
+        class _Ordered(_FakeAsyncSession):
+            async def send_client_content(self, **kwargs) -> None:
+                order.append(kwargs["turns"].parts[0].text)
+
+            async def send_realtime_input(self, **kwargs) -> None:
+                order.append(kwargs.get("text", "?"))
+
+            async def receive(self):
+                await asyncio.sleep(0.02)
+                yield SimpleNamespace(server_content=None)
+
+        # Outros arquivos de teste também trocam este módulo; aqui interessa ler o texto enviado
+        part = SimpleNamespace(from_text=lambda text: SimpleNamespace(text=text))
+        patcher = mock.patch.object(sys.modules["google.genai.types"], "Part", part)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        memory = {"text": ""}
+        second = _Ordered([])
+        session = self._session([_Ordered([]), second], context_provider=lambda: memory["text"])
+        self.assertTrue(session.start(connect_timeout_s=3.0))
+        self.assertEqual(order, [])  # fora de partida não há o que lembrar
+        memory["text"] = "Você MORREU para Yasuo"
+        self.assertTrue(session.start_fresh())
+        self._wait(lambda: self.attempts == 2 and session.is_connected)
+        session.prompt_speech("quantas vezes eu morri?")
+        self._wait(lambda: len(order) == 2)
+        self.assertEqual(order, ["Você MORREU para Yasuo", "quantas vezes eu morri?"])
+
+    def test_resumed_connection_is_not_reseeded(self) -> None:
+        session = self._session([_FakeAsyncSession([])], context_provider=lambda: "resumo")
+        session._resumption_handle = "res-1"
+        self.assertFalse(session._restore_context())
+        session._resumption_handle = None
+        self.assertTrue(session._restore_context())
+
+    def test_rejected_memory_does_not_disable_tools_or_loop(self) -> None:
+        class _Rejects(_FakeAsyncSession):
+            async def receive(self):
+                await asyncio.sleep(0.03)
+                raise RuntimeError("1007 Request contains an invalid argument.")
+                yield  # pragma: no cover
+
+        good = _FakeAsyncSession([])
+        status: list[str] = []
+        session = self._session(
+            [_Rejects([]), good], context_provider=lambda: "resumo", on_status=status.append,
+            tool_handlers={"consultar_minimapa": lambda _a: "ok"},
+        )
+        self.assertTrue(session.start(connect_timeout_s=3.0))
+        self._wait(lambda: self.attempts >= 2 and sum("conectado" in m for m in status) == 2)
+        self.assertEqual(good.client_contents, [])
+        self.assertIn("tools", status[-1])
+
+    def test_connection_that_always_drops_gives_up_instead_of_looping(self) -> None:
+        class _Drops(_FakeAsyncSession):
+            async def receive(self):
+                raise RuntimeError("1011 internal error")
+                yield  # pragma: no cover
+
+        session = self._session([_Drops([])])
+        real_sleep = asyncio.sleep
+        with mock.patch("jarvis_coach.live_brain.asyncio.sleep", lambda s: real_sleep(min(s, 0.01))):
+            session.start(connect_timeout_s=3.0)
+            self._wait(lambda: session.fatal_error is not None)
+        self.assertFalse(session.is_connected)
+        self.assertLessEqual(self.attempts, 5)
+
+    def test_interrupt_discards_rest_of_old_answer_but_not_the_new_one(self) -> None:
+        gate = threading.Event()
+        heard: list[str] = []
+        msg = self._audio_msg
+
+        class _Session(_FakeAsyncSession):
+            async def receive(self):
+                yield msg(b"v1", "velha")
+                while not gate.is_set():
+                    await asyncio.sleep(0.005)
+                yield msg(b"v2", " resto")
+                yield msg(b"", done=True)
+                yield msg(b"n1", "nova")
+                yield msg(b"", done=True)
+                await asyncio.sleep(5)
+
+        session = self._session([_Session([])], on_transcript=heard.append)
+        self.assertTrue(session.start(connect_timeout_s=3.0))
+        player = session.pcm_player
+        self._wait(lambda: player.pushed == [b"v1"])
+        self.assertTrue(session.is_busy)
+        session.interrupt()
+        self.assertFalse(session.is_busy)
+        session.end_audio_turn()
+        self.assertTrue(session.is_answering_player)
+        gate.set()
+        self._wait(lambda: len(heard) == 2)
+        self.assertEqual(player.pushed, [b"v1", b"n1"])
+        self.assertEqual(heard, ["velha", "nova"])
+        self.assertFalse(session.is_busy)
+
+    def test_stale_prompt_is_not_spoken_late(self) -> None:
+        fake = _FakeAsyncSession([])
+        session = self._session([fake])
+        session._pending_outbound.append(("prompt", ("Dragão em 30s", None), time.monotonic() - 20))
+        self.assertTrue(session.start(connect_timeout_s=3.0))
+        session.prompt_speech("Barão agora")
+        self._wait(lambda: bool(fake.realtime_inputs))
+        self.assertEqual([i.get("text") for i in fake.realtime_inputs], ["Barão agora"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,6 @@ function Get-InstalledVersion([string]$Root) {
 
 $OldVersion = Get-InstalledVersion $TargetRoot
 $ReqPath = Join-Path $TargetRoot "requirements.txt"
-$OldReqHash = Get-OptionalFileHash $ReqPath
 
 Write-Host "Versao atual instalada : v$OldVersion"
 Write-Host "Pasta do projeto       : $TargetRoot"
@@ -112,12 +111,21 @@ if (-not $UpdatedViaGit) {
 
 $NewReqHash = Get-OptionalFileHash $ReqPath
 $VenvPython = Join-Path $TargetRoot ".venv\Scripts\python.exe"
-if (($OldReqHash -ne $NewReqHash) -and (Test-Path -LiteralPath $VenvPython)) {
+# A marca so e gravada quando o pip termina bem: se a internet cair no meio, a proxima
+# atualizacao tenta instalar de novo em vez de achar que ja esta tudo certo.
+$ReqMark = Join-Path $TargetRoot ".venv\jarvis_requirements.sha256"
+$InstalledReqHash = ""
+if (Test-Path -LiteralPath $ReqMark) {
+    $InstalledReqHash = (Get-Content -LiteralPath $ReqMark -Raw).Trim()
+}
+if (($InstalledReqHash -ne $NewReqHash) -and (Test-Path -LiteralPath $VenvPython)) {
     Write-Host ""
-    Write-Host "[DEPS] requirements.txt mudou -> atualizando bibliotecas no .venv..."
+    Write-Host "[DEPS] Conferindo e atualizando bibliotecas no .venv..."
     & $VenvPython -m pip install -q -r $ReqPath
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[AVISO] Nao foi possivel atualizar dependencias automaticamente. Rode instalar.bat se precisar." -ForegroundColor Yellow
+    } else {
+        Set-Content -LiteralPath $ReqMark -Value $NewReqHash
     }
 }
 

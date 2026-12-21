@@ -4,24 +4,19 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   Instalador - LoL Jarvis Coach v3.0 (Windows 11)
+echo   Instalador - LoL Jarvis Coach v4.0 (Windows 11)
 echo ========================================================
 echo.
 
-where py >nul 2>nul
-if %errorlevel%==0 (
-    set "PY_CMD=py -3"
-) else (
-    where python >nul 2>nul
-    if %errorlevel%==0 (
-        set "PY_CMD=python"
-    ) else (
-        echo [ERRO] Python 3.11+ nao encontrado no seu Windows!
-        echo Baixe em: https://www.python.org/downloads/
-        echo IMPORTANTE: marque a caixa "Add python.exe to PATH" ao instalar.
-        pause
-        exit /b 1
-    )
+set "PY_CMD="
+where py >nul 2>nul && set "PY_CMD=py -3"
+if not defined PY_CMD where python >nul 2>nul && set "PY_CMD=python"
+if not defined PY_CMD (
+    echo [ERRO] Python 3.11+ nao encontrado no seu Windows!
+    echo Baixe em: https://www.python.org/downloads/
+    echo IMPORTANTE: marque a caixa "Add python.exe to PATH" ao instalar.
+    pause
+    exit /b 1
 )
 
 echo [1/4] Verificando versao do Python (requer 3.11+)...

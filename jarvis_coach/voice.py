@@ -887,63 +887,53 @@ class JarvisSpeaker:
                 break
 
             self._interrupt_event.clear()
-
-            # 1) Caminho principal: Gemini 3.8 Flash-Lite TTS (voz natural de estúdio + jargões de LoL!)
-            pcm_tuple: tuple[bytes, int, int] | None = None
-            gemini_err: str | None = None
-            if self._can_try_gemini_tts():
-                pcm_tuple, gemini_err, status = self._resolve_gemini_pcm(job)
-                if pcm_tuple is None and gemini_err:
-                    if status in {400, 403, 404, 429, 500, 502, 503, 504}:
-                        cooldown = 180.0 if status in {403, 404} else 60.0
-                        self._gemini_tts_cooldown_until = time.monotonic() + cooldown
-                    print(f"[AVISO VOZ] {gemini_err} -> usando fallback Edge TTS.", flush=True)
-
-            if self._interrupt_event.is_set() or time.monotonic() > job.expires_at:
-                self._queue.task_done()
-                continue
-
-            if pcm_tuple is not None:
-                self._is_speaking.set()
-                try:
-                    self._last_engine_used = f"{self.config.gemini_tts_model} ({self.config.live_voice_name})"
-                    played = self._play_pcm16_in_memory(*pcm_tuple)
-                    if not played:
-                        played = self._play_wav_short_temp_fallback(*pcm_tuple)
-                    if not played:
-                        self._last_engine_used = "windows-sapi"
-                        self._play_windows_sapi(job.text)
-                finally:
-                    self._is_speaking.clear()
-                    self._queue.task_done()
-                continue
-
-            # 2) Fallback: edge-tts em RAM (com fonética LoL BR para vozes monolíngues) -> Windows SAPI
-            mp3_bytes, tts_err = self._resolve_mp3_bytes(job)
-
-            if self._interrupt_event.is_set() or time.monotonic() > job.expires_at:
-                self._queue.task_done()
-                continue
-
-            self._is_speaking.set()
             try:
-                if mp3_bytes:
-                    self._last_engine_used = f"edge-tts ({self.config.voice_name})"
-                    played = self._play_mp3_in_memory(mp3_bytes)
-                    if not played:
-                        played = self._play_mp3_short_temp_fallback(mp3_bytes)
-                    if not played:
-                        print("[AVISO VOZ] Reprodução MP3 falhou; usando voz nativa do Windows.", flush=True)
-                        self._last_engine_used = "windows-sapi"
-                        self._play_windows_sapi(job.text)
-                else:
-                    if tts_err:
-                        print(f"[AVISO VOZ] {tts_err} -> usando voz nativa do Windows.", flush=True)
-                    self._last_engine_used = "windows-sapi"
-                    self._play_windows_sapi(job.text)
+                self._process_job(job)
+            except Exception as exc:
+                # Sem isto, um erro qualquer matava esta thread e o Jarvis ficava mudo até reiniciar.
+                print(f"[AVISO VOZ] Falha ao falar: {type(exc).__name__}: {exc}", flush=True)
             finally:
                 self._is_speaking.clear()
                 self._queue.task_done()
+
+    def _should_drop(self, job: _SpeechJob) -> bool:
+        return self._interrupt_event.is_set() or time.monotonic() > job.expires_at
+
+    def _process_job(self, job: _SpeechJob) -> None:
+        # 1) Caminho principal: Gemini 3.8 Flash-Lite TTS (voz natural de estúdio + jargões de LoL!)
+        if self._can_try_gemini_tts():
+            pcm_tuple, gemini_err, status = self._resolve_gemini_pcm(job)
+            if pcm_tuple is None and gemini_err:
+                if status in {400, 403, 404, 429, 500, 502, 503, 504}:
+                    cooldown = 180.0 if status in {403, 404} else 60.0
+                    self._gemini_tts_cooldown_until = time.monotonic() + cooldown
+                print(f"[AVISO VOZ] {gemini_err} -> usando fallback Edge TTS.", flush=True)
+            if self._should_drop(job):
+                return
+            if pcm_tuple is not None:
+                self._is_speaking.set()
+                self._last_engine_used = f"{self.config.gemini_tts_model} ({self.config.live_voice_name})"
+                if not self._play_pcm16_in_memory(*pcm_tuple) and not self._play_wav_short_temp_fallback(*pcm_tuple):
+                    self._last_engine_used = "windows-sapi"
+                    self._play_windows_sapi(job.text)
+                return
+
+        # 2) Fallback: edge-tts em RAM (com fonética LoL BR para vozes monolíngues) -> Windows SAPI
+        if self._should_drop(job):
+            return
+        mp3_bytes, tts_err = self._resolve_mp3_bytes(job)
+        if self._should_drop(job):
+            return
+        self._is_speaking.set()
+        if mp3_bytes:
+            self._last_engine_used = f"edge-tts ({self.config.voice_name})"
+            if self._play_mp3_in_memory(mp3_bytes) or self._play_mp3_short_temp_fallback(mp3_bytes):
+                return
+            print("[AVISO VOZ] Reprodução MP3 falhou; usando voz nativa do Windows.", flush=True)
+        elif tts_err:
+            print(f"[AVISO VOZ] {tts_err} -> usando voz nativa do Windows.", flush=True)
+        self._last_engine_used = "windows-sapi"
+        self._play_windows_sapi(job.text)
 
     def _play_pcm16_in_memory(self, pcm_bytes: bytes, sample_rate: int, channels: int) -> bool:
         """Toca PCM16 direto na RAM via sounddevice com corte imediato (<10 ms) em barge-in."""
@@ -974,6 +964,8 @@ class JarvisSpeaker:
                 stream.write(scaled[offset : offset + step])
             return True
         except Exception as exc:
+            if self._interrupt_event.is_set():
+                return True  # foi o corte de voz que abortou o stream; não toca de novo no plano B
             print(f"[AVISO VOZ] Falha no sounddevice: {exc}", flush=True)
             return False
         finally:

@@ -321,11 +321,6 @@ class GeminiLiveSession:
         if not self._server_generating:
             self._discard_audio_until = 0.0
 
-    def _reply_finished(self) -> None:
-        self._server_generating = False
-        self._reply_expected_until = 0.0
-        self._discard_audio_until = 0.0
-
     @property
     def active_model(self) -> str:
         return self._active_model
@@ -528,6 +523,7 @@ class GeminiLiveSession:
 
         while not self._stop_event.is_set():
             connected_at = 0.0
+            seeded = False
             model_id = models_to_try[min(model_idx, len(models_to_try) - 1)]
             self._active_model = model_id
             live_cfg = build_live_connect_config(
@@ -542,13 +538,14 @@ class GeminiLiveSession:
             try:
                 async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
                     connected_at = time.monotonic()
-                    self._reply_finished()
-                    self._restore_context()
+                    # Nada da conexão antiga continua, mas uma pergunta que a acordou segue esperando resposta
+                    self._server_generating = False
+                    self._discard_audio_until = 0.0
+                    seeded = self._restore_context()
                     self._connected = True
                     self._ever_connected = True
                     self._waiting_wakeup = False
                     self._waking = False
-                    consecutive_failures = 0
                     self._ready_event.set()
                     extras: list[str] = []
                     if allow_tools:
@@ -594,7 +591,9 @@ class GeminiLiveSession:
                         return
                     continue
 
-                consecutive_failures += 1
+                # Só conta como saudável quem ficou de pé: conectar e cair em seguida, sem parar, é falha.
+                config_works = connected_at > 0 and time.monotonic() - connected_at >= 10.0
+                consecutive_failures = 1 if config_works else consecutive_failures + 1
 
                 # 2) Handle de retomada expirado/inválido após reconexão -> limpa handle e reconecta no mesmo modelo
                 if self._resumption_handle is not None and (
@@ -610,9 +609,13 @@ class GeminiLiveSession:
 
                 # 3) Se 1007 / invalid argument por conta de vocab/search/tools, degrada suavemente antes de trocar modelo
                 # (se esta configuração já funcionou, o 1007 é passageiro: não perde recursos por isso)
-                config_works = connected_at > 0 and time.monotonic() - connected_at >= 10.0
                 if config_works and "1007" in err_txt:
                     self._resumption_handle = None
+                elif seeded and "1007" in err_txt:
+                    # Foi o resumo da partida que o servidor recusou, não a configuração.
+                    self.context_provider = None
+                    self._emit_status("O Gemini recusou o resumo da partida; seguindo só com as ferramentas.")
+                    continue
                 elif "1007" in err_txt or "invalid" in err_low:
                     if allow_custom_vocab:
                         allow_custom_vocab = False
@@ -667,18 +670,20 @@ class GeminiLiveSession:
             self._connected = False
             await asyncio.sleep(0.3)
 
-    def _restore_context(self) -> None:
+    def _restore_context(self) -> bool:
         """Sessão sem handle nasce vazia: recoloca o resumo da partida antes de qualquer pergunta."""
         if self._resumption_handle is not None or self.context_provider is None:
-            return
+            return False
         try:
             summary = self.context_provider().strip()
         except Exception as exc:
             self._emit_status(f"Não consegui montar o resumo da partida: {str(exc)[:80]}")
-            return
-        if summary:
-            self._pending_outbound.appendleft(("idle_context", summary, time.monotonic()))
-            self._emit_status("Memória da partida recolocada na conversa.")
+            return False
+        if not summary:
+            return False
+        self._pending_outbound.appendleft(("idle_context", summary, time.monotonic()))
+        self._emit_status("Memória da partida recolocada na conversa.")
+        return True
 
     async def _send_silent_context(self, session: Any, text: str) -> None:
         from google.genai import types
@@ -877,7 +882,10 @@ class GeminiLiveSession:
                     out_buf.append(out_tr.text)
 
                 if getattr(sc, "turn_complete", False):
-                    self._reply_finished()
+                    self._server_generating = False
+                    self._discard_audio_until = 0.0
+                    if not discarding:  # o fim de uma fala cortada não encerra a espera da próxima
+                        self._reply_expected_until = 0.0
                     if in_buf and self.on_user_transcript:
                         self.on_user_transcript("".join(in_buf).strip())
                     if out_buf and self.on_transcript:
