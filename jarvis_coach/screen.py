@@ -20,6 +20,8 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageStat
 
+from .window_focus import get_lol_window_rect
+
 
 @dataclass(frozen=True)
 class ScreenCapture:
@@ -109,8 +111,66 @@ def crop_and_encode(
     )
 
 
+def select_target_region(
+    monitors: list[dict[str, int]],
+    monitor_index: int = 1,
+    lol_rect: tuple[int, int, int, int] | None = None,
+) -> dict[str, int] | None:
+    """Escolhe a região exata de captura sem misturar 2 monitores.
+
+    Prioridade:
+    1. Área útil da janela do LoL (`lol_rect`), esteja ela no monitor 1 ou 2 (mesmo com X negativo).
+    2. Monitor Principal do Windows (`left == 0` e `top == 0`) quando `monitor_index <= 1`.
+    3. Monitor escolhido manualmente (`MONITOR_INDEX`), nunca `monitors[0]` (desktop combinado).
+    """
+    if lol_rect is not None:
+        left, top, right, bottom = lol_rect
+        w = int(right) - int(left)
+        h = int(bottom) - int(top)
+        if w >= 640 and h >= 480 and left > -20000 and top > -20000:
+            return {"left": int(left), "top": int(top), "width": w, "height": h}
+
+    if not monitors:
+        return None
+    if len(monitors) == 1:
+        m = monitors[0]
+        return {
+            "left": int(m["left"]),
+            "top": int(m["top"]),
+            "width": int(m["width"]),
+            "height": int(m["height"]),
+        }
+
+    singles = monitors[1:]
+    if monitor_index <= 1:
+        for m in singles:
+            if int(m.get("left", -1)) == 0 and int(m.get("top", -1)) == 0:
+                return {
+                    "left": int(m["left"]),
+                    "top": int(m["top"]),
+                    "width": int(m["width"]),
+                    "height": int(m["height"]),
+                }
+        m = singles[0]
+        return {
+            "left": int(m["left"]),
+            "top": int(m["top"]),
+            "width": int(m["width"]),
+            "height": int(m["height"]),
+        }
+
+    idx = min(monitor_index, len(monitors) - 1)
+    m = monitors[idx]
+    return {
+        "left": int(m["left"]),
+        "top": int(m["top"]),
+        "width": int(m["width"]),
+        "height": int(m["height"]),
+    }
+
+
 class ScreenCapturer:
-    """Wrapper ultraleve em cima do `mss` com handle persistente por thread (zero churn de GDI)."""
+    """Wrapper ultraleve em cima do `mss` com auto-trava na janela do LoL (multi-monitor seguro)."""
 
     def __init__(
         self,
@@ -126,6 +186,15 @@ class ScreenCapturer:
         self._tls = threading.local()
         self._handles_lock = threading.Lock()
         self._handles: list[Any] = []
+        self._cached_lol_rect: tuple[int, int, int, int] | None = None
+        self._cached_lol_rect_ts: float = 0.0
+
+    def _get_lol_rect_cached(self) -> tuple[int, int, int, int] | None:
+        now = time.monotonic()
+        if (now - self._cached_lol_rect_ts) >= 1.5:
+            self._cached_lol_rect = get_lol_window_rect()
+            self._cached_lol_rect_ts = now
+        return self._cached_lol_rect
 
     def _get_sct(self) -> Any | None:
         sct = getattr(self._tls, "sct", None)
@@ -170,15 +239,48 @@ class ScreenCapturer:
             except Exception:
                 pass
 
+    def describe_capture_target(self) -> list[str]:
+        """Retorna linhas de diagnóstico listando monitores detectados e o alvo escolhido."""
+        lines: list[str] = []
+        sct = self._get_sct()
+        if sct is None:
+            return ["[AVISO] mss indisponível neste ambiente."]
+        monitors = list(sct.monitors)
+        for i, m in enumerate(monitors[1:], start=1):
+            is_primary = int(m.get("left", -1)) == 0 and int(m.get("top", -1)) == 0
+            tag = " [PRINCIPAL]" if is_primary else ""
+            lines.append(
+                f"  Monitor {i}: {m['width']}x{m['height']} em ({m['left']}, {m['top']}){tag}"
+            )
+        lol_rect = get_lol_window_rect()
+        region = select_target_region(monitors, monitor_index=self.monitor_index, lol_rect=lol_rect)
+        if lol_rect is not None and region is not None:
+            lines.append(
+                f"  Alvo ativo: Janela do LoL detectada automaticamente "
+                f"({region['width']}x{region['height']} em {region['left']},{region['top']})"
+            )
+        elif region is not None:
+            lines.append(
+                f"  Alvo ativo: Monitor Principal/Configurado "
+                f"({region['width']}x{region['height']} em {region['left']},{region['top']}) "
+                f"— quando o LoL abrir, a captura trava automaticamente na janela do jogo."
+            )
+        return lines
+
+    def _resolve_region(self, sct: Any) -> dict[str, int] | None:
+        lol_rect = self._get_lol_rect_cached()
+        return select_target_region(list(sct.monitors), monitor_index=self.monitor_index, lol_rect=lol_rect)
+
     def _grab_full_image(self) -> Image.Image | None:
         for _attempt in range(2):
             sct = self._get_sct()
             if sct is None:
                 return None
             try:
-                monitors = sct.monitors
-                idx = self.monitor_index if self.monitor_index < len(monitors) else 1
-                raw = sct.grab(monitors[idx])
+                region = self._resolve_region(sct)
+                if region is None:
+                    return None
+                raw = sct.grab(region)
                 return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             except Exception:
                 self._reset_thread_sct()
@@ -191,9 +293,9 @@ class ScreenCapturer:
             if sct is None:
                 return None
             try:
-                monitors = sct.monitors
-                idx = self.monitor_index if self.monitor_index < len(monitors) else 1
-                mon = monitors[idx]
+                mon = self._resolve_region(sct)
+                if mon is None:
+                    return None
                 w = int(mon["width"])
                 h = int(mon["height"])
                 side_px = max(64, min(w, h, int(h * self.minimap_ratio)))

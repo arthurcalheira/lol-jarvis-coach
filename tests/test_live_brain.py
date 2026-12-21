@@ -125,19 +125,25 @@ class TestLiveBrain(unittest.TestCase):
 
     def test_build_live_connect_config_rules_across_models(self) -> None:
         cfg = Config(gemini_api_key="AIzaFake")
+        self.assertEqual(cfg.live_voice_name, "Orus")
 
-        # 1. gemini-live-1: thinking_level=MINIMAL + Google Search + tools + compression + resumption
+        # 1. gemini-live-1: thinking_level=MINIMAL + custom_vocabulary LoL BR + Google Search + tools
         c1 = build_live_connect_config(cfg, "gemini-live-1", resumption_handle="hdl-1")
         self.assertEqual(getattr(c1.kwargs["thinking_config"], "thinking_level", None), "MINIMAL")
         self.assertEqual(getattr(c1.kwargs["session_resumption"], "handle", None), "hdl-1")
         self.assertIn("context_window_compression", c1.kwargs)
+        vocab = c1.kwargs["input_audio_transcription"].kwargs.get("custom_vocabulary", [])
+        self.assertIn("Irelia", vocab)
+        self.assertIn("slow push", vocab)
+        self.assertIn("BORK", vocab)
         tools = c1.kwargs["tools"]
         self.assertTrue(any("google_search" in t for t in tools))
         self.assertTrue(any("function_declarations" in t for t in tools))
 
-        # 2. gemini-3.8-live: NUNCA deve enviar thinking_level nem google_search (evita erro 1007!)
+        # 2. gemini-3.8-live: NUNCA deve enviar thinking_level, google_search nem custom_vocabulary
         c38 = build_live_connect_config(cfg, "gemini-3.8-live")
         self.assertNotIn("thinking_config", c38.kwargs)
+        self.assertNotIn("custom_vocabulary", c38.kwargs["input_audio_transcription"].kwargs)
         tools38 = c38.kwargs.get("tools", [])
         self.assertFalse(any("google_search" in t for t in tools38))
 

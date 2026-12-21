@@ -1,21 +1,27 @@
-"""Voz PT-BR 100% em RAM com interrupção instantânea (<10 ms) e fallback à prova de falha.
+"""Voz PT-BR de estúdio com pronúncia nativa de jargões de LoL, 100% em RAM e <10 ms de barge-in.
 
-Cadeia de reprodução sem falhas:
-1. edge-tts via stream() direto na memória RAM (zero arquivo em disco, zero bug 127 chars!)
-   -> decodificação MP3 em ~1.5 ms via `miniaudio` -> reprodução direta via `sounddevice` (ou `miniaudio`).
-2. Se `miniaudio` não estiver disponível: fallback em arquivo curto no tempdir do Windows (`winmm.dll`)
-   ou `afplay`/`ffplay` no macOS/Linux.
-3. Se `edge-tts` falhar (ex: HTTP 403 ou oscilação de rede): fallback automático para a voz nativa
-   offline do Windows 11 (System.Speech / SAPI PT-BR) + log visível no terminal — Jarvis NUNCA fica mudo!
+Cadeia de voz à prova de falhas (R$ 0 no Free Tier):
+1. Gemini 3.8 Flash-Lite TTS (`gemini-3.8-flash-lite-tts` via Interactions API) — mesma voz neural
+   natural de estúdio do Gemini Live (`Orus`, `Charon` ou qualquer uma das 107 vozes nativas `pt-BR`),
+   que pronuncia jargões em inglês do LoL (wave, slow push, freeze, gank, ward, BORK, spike) com
+   naturalidade brasileira, mais filtro de corte de ruído final (fade-out 15 ms) e cache WAV em RAM/disco.
+2. Fallback automático para `edge-tts` em RAM + `miniaudio` -> `sounddevice`, aplicando um dicionário
+   fonético de LoL BR quando a voz selecionada é monolíngue (`pt-BR-AntonioNeural`) para evitar
+   leituras robóticas dos termos em inglês.
+3. Fallback 100% offline para a voz nativa do Windows 11 (System.Speech / SAPI PT-BR) com fonética LoL BR.
 
-Também fornece reprodução direta de PCM 24 kHz mono (para o modo `gemini-4-live` em 0,4s!).
+Também fornece reprodução direta de PCM 24 kHz mono (para o modo `gemini-live-1` em ~0,4s!).
 """
 
 from __future__ import annotations
 
 import array
 import asyncio
+import base64
 import hashlib
+import io
+import json
+import math
 import os
 import queue
 import re
@@ -25,11 +31,24 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .config import Config
+
+CURATED_JARVIS_VOICES: tuple[tuple[str, str], ...] = (
+    ("Orus", "Masculina firme, calma e limpa (padrão estilo Jarvis)"),
+    ("Charon", "Masculina grave, informativa e serena"),
+    ("Alnilam", "Masculina decidida e direta para calls rápidas"),
+    ("Fenrir", "Masculina enérgica e marcante"),
+    ("Puck", "Masculina jovem, leve e ágil"),
+    ("Gacrux", "Feminina madura, calma e analítica"),
+    ("Kore", "Feminina firme e objetiva"),
+)
 
 _TTS_REPLACEMENTS: list[tuple[str, str]] = [
     (r"\b(\d+)\.(\d{3})g\b", r"\1\2 de ouro"),
@@ -51,15 +70,393 @@ _TTS_REPLACEMENTS: list[tuple[str, str]] = [
     (r"\b(\d+)s\b", r"\1 segundos"),
 ]
 
+# Dicionário fonético PT-BR aplicado APENAS em vozes monolíngues (ex: pt-BR-AntonioNeural / SAPI),
+# nunca no Gemini TTS ou em vozes multilíngues que já pronunciam inglês naturalmente.
+_LOL_BR_PHONETICS: list[tuple[str, str]] = [
+    # Expressões compostas primeiro
+    (r"\bslow\s+push\b", "slou pâsh"),
+    (r"\bfast\s+push\b", "fést pâsh"),
+    (r"\bhard\s+push\b", "rard pâsh"),
+    (r"\bpower\s+spike\b", "páuer ispaiki"),
+    (r"\bside\s+lane\b", "sáide lêine"),
+    (r"\bcontrol\s+ward\b", "control uórde"),
+    (r"\bpink\s+ward\b", "pinque uórde"),
+    (r"\blast\s+hit\b", "lést rít"),
+    (r"\ball[\s-]in\b", "ól in"),
+    (r"\bteam\s*fight\b", "tím fáite"),
+    (r"\bpick\s*off\b", "picófi"),
+    (r"\bearly\s+game\b", "ârli guêime"),
+    (r"\bmid\s+game\b", "mid guêime"),
+    (r"\blate\s+game\b", "lêite guêime"),
+    (r"\bsplit\s*push\b", "isplít pâsh"),
+    (r"\bkill\s+window\b", "quíl uíndou"),
+    (r"\bLee\s+Sin\b", "Lí Sín"),
+    # Termos de wave, macro e combate
+    (r"\bwaves\b", "uêives"),
+    (r"\bwave\b", "uêive"),
+    (r"\bfreezando\b", "frizando"),
+    (r"\bfreezada\b", "frizada"),
+    (r"\bfreezado\b", "frizado"),
+    (r"\bfreezar\b", "frizar"),
+    (r"\bfreeza\b", "friza"),
+    (r"\bfreeze\b", "fríze"),
+    (r"\bcrashando\b", "creshando"),
+    (r"\bcrashada\b", "creshada"),
+    (r"\bcrashar\b", "creshar"),
+    (r"\bcrasha\b", "cresha"),
+    (r"\bcrash\b", "crésh"),
+    (r"\bpush\b", "pâsh"),
+    (r"\bshove\b", "shâve"),
+    (r"\bbounce\b", "báunce"),
+    (r"\brecall\b", "ricól"),
+    (r"\bgankando\b", "guencando"),
+    (r"\bgankado\b", "guencado"),
+    (r"\bgankar\b", "guencar"),
+    (r"\bganka\b", "guenca"),
+    (r"\bganks\b", "guênques"),
+    (r"\bgank\b", "guênque"),
+    (r"\bwardado\b", "uardado"),
+    (r"\bwardada\b", "uardada"),
+    (r"\bwardar\b", "uardar"),
+    (r"\bwarda\b", "uarda"),
+    (r"\bwards\b", "uórdes"),
+    (r"\bward\b", "uórde"),
+    (r"\broaming\b", "rôuming"),
+    (r"\broamar\b", "rôumar"),
+    (r"\broam\b", "rôum"),
+    (r"\bspikes\b", "ispaikis"),
+    (r"\bspike\b", "ispaiki"),
+    (r"\bdaivar\b", "dáivar"),
+    (r"\bdivar\b", "dáivar"),
+    (r"\bdive\b", "dáive"),
+    (r"\bside\b", "sáide"),
+    (r"\btrades\b", "trêides"),
+    (r"\btrade\b", "trêide"),
+    (r"\bstacks\b", "istéques"),
+    (r"\bstackar\b", "istecar"),
+    (r"\bstacar\b", "istecar"),
+    (r"\bstack\b", "istéque"),
+    (r"\bdashes\b", "déshes"),
+    (r"\bdash\b", "désh"),
+    (r"\brange\b", "rêndge"),
+    (r"\bpoke\b", "pôuque"),
+    (r"\bpeel\b", "píl"),
+    (r"\bkiting\b", "cáiting"),
+    (r"\bkite\b", "cáite"),
+    (r"\bdisengage\b", "disenguêidge"),
+    (r"\bengage\b", "enguêidge"),
+    (r"\bbaitar\b", "bêitar"),
+    (r"\bbait\b", "bêite"),
+    (r"\bchase\b", "tchêise"),
+    (r"\bsplit\b", "isplít"),
+    (r"\bsmite\b", "ismáite"),
+    (r"\bignite\b", "ignáite"),
+    (r"\bflash\b", "flésh"),
+    (r"\bexhaust\b", "egzóste"),
+    (r"\bcleanse\b", "clênze"),
+    (r"\bghost\b", "gôust"),
+    (r"\bburst\b", "bârst"),
+    (r"\bscaling\b", "isquêiling"),
+    (r"\bscale\b", "isquêil"),
+    (r"\bsnowball\b", "isnouból"),
+    (r"\bmatchups\b", "métchâps"),
+    (r"\bmatchup\b", "métchâp"),
+    (r"\bleash\b", "lísh"),
+    (r"\bcheese\b", "tchíze"),
+    (r"\breset\b", "rizéti"),
+    (r"\boverextend\b", "ôuver extênde"),
+    (r"\bBotRK\b", "bórqui"),
+    (r"\bBORK\b", "bórqui"),
+    (r"\bQSS\b", "quê ésse ésse"),
+    (r"\bjungler\b", "jângler"),
+    (r"\bjungle\b", "jângou"),
+    (r"\blane\b", "lêine"),
+    (r"\bminions\b", "mínions"),
+    (r"\bminion\b", "mínion"),
+    (r"\bearly\b", "ârli"),
+    (r"\blate\b", "lêite"),
+    (r"\bprio\b", "prío"),
+    # Campeões comuns no Mid (evita sílaba tônica errada em vozes PT-BR simples)
+    (r"\bIrelia\b", "Irélia"),
+    (r"\bAkali\b", "Acáli"),
+    (r"\bAhri\b", "Ári"),
+    (r"\bYasuo\b", "Yásuo"),
+    (r"\bYone\b", "Yône"),
+    (r"\bSyndra\b", "Síndra"),
+    (r"\bOrianna\b", "Oriâna"),
+    (r"\bLeBlanc\b", "Leblânc"),
+    (r"\bHwei\b", "Ruêi"),
+]
 
-def sanitize_for_tts(text: str) -> str:
-    """Limpa markdown e expande siglas para o Jarvis falar com naturalidade em PT-BR."""
+
+def needs_ptbr_lol_phonetics(voice_name: str) -> bool:
+    """Vozes monolíngues (ex: pt-BR-AntonioNeural) se beneficiam da adaptação fonética de LoL BR."""
+    return "multilingual" not in (voice_name or "").lower()
+
+
+def apply_lol_ptbr_phonetics(text: str) -> str:
+    """Adapta jargões de LoL em inglês para pronúncia natural em motores TTS monolíngues PT-BR."""
+    out = text
+    for pattern, repl in _LOL_BR_PHONETICS:
+        out = re.sub(pattern, repl, out, flags=re.IGNORECASE)
+    return out
+
+
+def sanitize_for_tts(text: str, apply_lol_phonetics: bool = False) -> str:
+    """Limpa markdown, expande siglas e (opcionalmente) adapta jargões de LoL para vozes monolíngues."""
     cleaned = text.strip()
     cleaned = re.sub(r"[*_`#>~]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     for pattern, repl in _TTS_REPLACEMENTS:
         cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE)
+    if apply_lol_phonetics:
+        cleaned = apply_lol_ptbr_phonetics(cleaned)
     return cleaned.strip()
+
+
+def trim_tts_tail_artifact(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    """Remove chiado residual no final de respostas do Gemini 3.8 TTS e aplica fade-out suave de 15 ms."""
+    frame_bytes = max(2, channels * 2)
+    usable = len(pcm_bytes) - (len(pcm_bytes) % frame_bytes)
+    if usable <= frame_bytes * 4:
+        return pcm_bytes[:usable]
+
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    total_frames = len(samples) // channels
+    block_frames = max(1, int(sample_rate * 0.010))  # blocos de 10 ms
+
+    # Analisa apenas os últimos 360 ms (custo <0.3 ms) para detectar "fala -> pausa curta -> ruído final"
+    window_blocks = min(36, total_frames // block_frames)
+    if window_blocks >= 6:
+        start_frame = total_frames - (window_blocks * block_frames)
+        rms_list: list[float] = []
+        for b in range(window_blocks):
+            s0 = (start_frame + b * block_frames) * channels
+            s1 = s0 + block_frames * channels
+            acc = 0
+            for v in samples[s0:s1]:
+                acc += v * v
+            rms_list.append(math.sqrt(acc / float(max(1, s1 - s0))))
+
+        # 1) Procura uma pausa de silêncio (>=30 ms, rms < 180) seguida por chiado curto (<=140 ms) no fim
+        cut_block = window_blocks
+        quiet_run = 0
+        for idx in range(window_blocks - 1, -1, -1):
+            if rms_list[idx] < 180.0:
+                quiet_run += 1
+            else:
+                if quiet_run >= 3 and (window_blocks - (idx + 1 + quiet_run)) <= 14:
+                    # Verifica se antes dessa pausa havia fala real (rms >= 320)
+                    if any(r >= 320.0 for r in rms_list[: idx + 1]):
+                        cut_block = min(window_blocks, idx + 2)
+                        break
+                quiet_run = 0
+
+        # 2) Apara silêncio puro sobrando no final deixando 20 ms de respiro
+        while cut_block > 2 and rms_list[cut_block - 1] < 140.0 and rms_list[cut_block - 2] < 140.0:
+            cut_block -= 1
+
+        new_total_frames = start_frame + cut_block * block_frames
+        if 0 < new_total_frames < total_frames:
+            del samples[new_total_frames * channels :]
+            total_frames = new_total_frames
+
+    # 3) Fade-out suave nos últimos 15 ms para eliminar qualquer estalo/click ao encerrar o stream
+    fade_frames = min(total_frames, max(1, int(sample_rate * 0.015)))
+    fade_start = total_frames - fade_frames
+    for f in range(fade_frames):
+        gain = (fade_frames - 1 - f) / float(max(1, fade_frames))
+        base = (fade_start + f) * channels
+        for ch in range(channels):
+            samples[base + ch] = int(samples[base + ch] * gain)
+
+    return samples.tobytes()
+
+
+def encode_pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    """Empacota PCM16 little-endian em um buffer WAV na memória (para cache em disco)."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def decode_wav_to_pcm16(wav_bytes: bytes) -> tuple[bytes, int, int] | None:
+    """Extrai (pcm16_bytes, sample_rate, channels) de um buffer WAV na memória."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return None
+            return wf.readframes(wf.getnframes()), int(wf.getframerate()), int(wf.getnchannels())
+    except Exception:
+        return None
+
+
+def _extract_interaction_audio_b64(data: dict[str, Any]) -> tuple[str | None, str]:
+    """Localiza o áudio base64 e o mime_type na resposta JSON da Interactions API."""
+    out_audio = data.get("output_audio")
+    if isinstance(out_audio, dict) and out_audio.get("data"):
+        return str(out_audio["data"]), str(out_audio.get("mime_type") or out_audio.get("mimeType") or "audio/wav")
+
+    for item in data.get("outputs") or []:
+        if not isinstance(item, dict):
+            continue
+        mime = str(item.get("mime_type") or item.get("mimeType") or "")
+        if (item.get("type") == "audio" or mime.startswith("audio/")) and item.get("data"):
+            return str(item["data"]), mime or "audio/wav"
+        for sub in item.get("content") or []:
+            if not isinstance(sub, dict):
+                continue
+            smime = str(sub.get("mime_type") or sub.get("mimeType") or "")
+            if (sub.get("type") == "audio" or smime.startswith("audio/")) and sub.get("data"):
+                return str(sub["data"]), smime or "audio/wav"
+    return None, ""
+
+
+def synthesize_gemini_tts_audio(
+    text: str,
+    api_key: str,
+    model: str = "gemini-3.8-flash-lite-tts",
+    voice_name: str = "Orus",
+    timeout_s: float = 10.0,
+) -> tuple[tuple[bytes, int, int] | None, str | None, int | None]:
+    """Sintetiza fala PT-BR natural via Gemini 3.8 TTS (Interactions API, Free Tier R$ 0).
+
+    Retorna `((pcm16_bytes, sample_rate, channels) | None, erro_ou_None, http_status_ou_None)`.
+    Usa apenas `urllib.request` da biblioteca padrão (100% compatível com Python 3.15).
+    """
+    spoken = sanitize_for_tts(text, apply_lol_phonetics=False)
+    if not spoken:
+        return None, None, None
+    if not api_key or "COLE_SUA_CHAVE" in api_key.upper():
+        return None, "GEMINI_API_KEY ausente.", None
+
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "type": "user_input",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": spoken,
+                        "annotations": [
+                            {
+                                "type": "speech_metadata",
+                                "style": (
+                                    "Brazilian Portuguese esports coach in Jarvis style: calm, firm, crisp "
+                                    "and brisk; pronounce English League of Legends jargon naturally as a "
+                                    "Brazilian Challenger player on Discord"
+                                ),
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+        "response_format": {"type": "audio"},
+        "generation_config": {
+            "speech_config": [{"voice": voice_name}],
+        },
+    }
+
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="ignore")[:180]
+        except Exception:
+            pass
+        return None, f"Gemini TTS HTTP {exc.code}: {detail or exc.reason}", int(exc.code)
+    except Exception as exc:
+        return None, f"Gemini TTS falhou ({type(exc).__name__}: {exc})", None
+
+    b64_data, mime = _extract_interaction_audio_b64(body if isinstance(body, dict) else {})
+    if not b64_data:
+        return None, "Gemini TTS retornou resposta sem áudio.", None
+
+    try:
+        raw_audio = base64.b64decode(b64_data)
+    except Exception as exc:
+        return None, f"Gemini TTS base64 inválido: {exc}", None
+
+    if raw_audio[:4] == b"RIFF":
+        decoded = decode_wav_to_pcm16(raw_audio)
+        if decoded is None:
+            return None, "Gemini TTS retornou WAV inválido.", None
+        pcm_bytes, sample_rate, channels = decoded
+    elif "mpeg" in mime.lower() or "mp3" in mime.lower():
+        decoded = decode_mp3_to_pcm16(raw_audio)
+        if decoded is None:
+            return None, "Falha ao decodificar MP3 do Gemini TTS.", None
+        pcm_bytes, sample_rate, channels = decoded
+    else:
+        rate_match = re.search(r"rate=(\d+)", mime)
+        sample_rate = int(rate_match.group(1)) if rate_match else 24000
+        channels = 1
+        pcm_bytes = raw_audio
+
+    clean_pcm = trim_tts_tail_artifact(pcm_bytes, sample_rate=sample_rate, channels=channels)
+    return (clean_pcm, sample_rate, channels), None, 200
+
+
+def list_gemini_ptbr_voices(
+    api_key: str,
+    page_size: int = 50,
+    timeout_s: float = 8.0,
+) -> tuple[list[dict[str, str]], str | None]:
+    """Lista vozes nativas `pt-BR` da Extended Voice Library do Google (usáveis no Live e no 3.8 TTS)."""
+    if not api_key or "COLE_SUA_CHAVE" in api_key.upper():
+        return [], "GEMINI_API_KEY não configurada."
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/voices?language_code=pt-BR&page_size={int(page_size)}"
+    req = urllib.request.Request(
+        url,
+        headers={"x-goog-api-key": api_key},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return [], f"HTTP {exc.code}: {exc.reason}"
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+    voices_out: list[dict[str, str]] = []
+    for item in data.get("voices") or []:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("voiceId") or item.get("id") or item.get("name") or "").strip()
+        if not vid:
+            continue
+        if vid.startswith("voices/"):
+            vid = vid.split("/", 1)[1]
+        voices_out.append(
+            {
+                "id": vid,
+                "display_name": str(item.get("displayName") or item.get("display_name") or vid),
+                "gender": str(item.get("gender") or ""),
+                "description": str(item.get("description") or ""),
+            }
+        )
+    return voices_out, None
 
 
 def scale_pcm16(pcm_bytes: bytes, volume: float) -> bytes:
@@ -97,7 +494,7 @@ async def _synthesize_edge_tts_bytes_async(text: str, voice: str, rate: str) -> 
 
 def synthesize_mp3_bytes(text: str, voice: str, rate: str) -> tuple[bytes | None, str | None]:
     """Retorna (mp3_bytes, erro_ou_None) gerados via edge-tts diretamente na RAM."""
-    spoken = sanitize_for_tts(text)
+    spoken = sanitize_for_tts(text, apply_lol_phonetics=needs_ptbr_lol_phonetics(voice))
     if not spoken:
         return None, None
     try:
@@ -263,12 +660,15 @@ class _SpeechJob:
 
 
 class JarvisSpeaker:
-    """Fila de fala assíncrona com decodificação em RAM, cache instantâneo e fallback Windows SAPI."""
+    """Fila de fala assíncrona com Gemini 3.8 TTS em RAM, fallback Edge TTS (fonética LoL) e Windows SAPI."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self._queue: queue.Queue[_SpeechJob | None] = queue.Queue()
         self._ram_cache: dict[str, bytes] = {}
+        self._pcm_ram_cache: dict[str, tuple[bytes, int, int]] = {}
+        self._gemini_tts_cooldown_until: float = 0.0
+        self._last_engine_used: str = ""
         self._stop_event = threading.Event()
         self._interrupt_event = threading.Event()
         self._is_speaking = threading.Event()
@@ -282,6 +682,17 @@ class JarvisSpeaker:
     def is_speaking(self) -> bool:
         return self._is_speaking.is_set()
 
+    @property
+    def last_engine_used(self) -> str:
+        return self._last_engine_used
+
+    def _can_try_gemini_tts(self) -> bool:
+        return (
+            self.config.tts_engine in {"auto", "gemini"}
+            and self.config.has_valid_api_key
+            and time.monotonic() >= self._gemini_tts_cooldown_until
+        )
+
     def speak(self, text: str, interrupt: bool = False, cache_key: str | None = None) -> None:
         cleaned = text.strip()
         if not cleaned:
@@ -293,7 +704,12 @@ class JarvisSpeaker:
     def prewarm_phrase(self, cache_key: str, text: str) -> None:
         """Pré-gera uma frase tática recorrente em background para resposta em <20 ms."""
         def _bg() -> None:
-            self._resolve_mp3_bytes(_SpeechJob(text=text, cache_key=cache_key))
+            job = _SpeechJob(text=text, cache_key=cache_key)
+            if self._can_try_gemini_tts():
+                pcm, _, _ = self._resolve_gemini_pcm(job)
+                if pcm is not None:
+                    return
+            self._resolve_mp3_bytes(job)
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -331,6 +747,48 @@ class JarvisSpeaker:
         self._queue.put(None)
         self._worker.join(timeout=2.0)
 
+    def _resolve_gemini_pcm(
+        self, job: _SpeechJob
+    ) -> tuple[tuple[bytes, int, int] | None, str | None, int | None]:
+        """Resolve áudio PCM16 via Gemini 3.8 TTS (com cache WAV em RAM/disco para frases fixas)."""
+        model = self.config.gemini_tts_model
+        voice = self.config.live_voice_name
+
+        if job.cache_key:
+            sig = hashlib.sha1(f"gem:{model}:{voice}:{job.text}".encode()).hexdigest()[:12]
+            mem_id = f"{job.cache_key}_{sig}"
+            if mem_id in self._pcm_ram_cache:
+                return self._pcm_ram_cache[mem_id], None, 200
+
+            self.config.cache_dir.mkdir(parents=True, exist_ok=True)
+            cached_path = self.config.cache_dir / f"{mem_id}.wav"
+            if cached_path.exists() and cached_path.stat().st_size > 44:
+                decoded = decode_wav_to_pcm16(cached_path.read_bytes())
+                if decoded is not None:
+                    self._pcm_ram_cache[mem_id] = decoded
+                    return decoded, None, 200
+
+            decoded, err, status = synthesize_gemini_tts_audio(
+                job.text,
+                api_key=self.config.gemini_api_key,
+                model=model,
+                voice_name=voice,
+            )
+            if decoded is not None:
+                self._pcm_ram_cache[mem_id] = decoded
+                try:
+                    cached_path.write_bytes(encode_pcm16_to_wav(*decoded))
+                except OSError:
+                    pass
+            return decoded, err, status
+
+        return synthesize_gemini_tts_audio(
+            job.text,
+            api_key=self.config.gemini_api_key,
+            model=model,
+            voice_name=voice,
+        )
+
     def _resolve_mp3_bytes(self, job: _SpeechJob) -> tuple[bytes | None, str | None]:
         if job.cache_key:
             sig = hashlib.sha1(f"{self.config.voice_name}:{self.config.voice_rate}:{job.text}".encode()).hexdigest()[:12]
@@ -367,6 +825,38 @@ class JarvisSpeaker:
                 break
 
             self._interrupt_event.clear()
+
+            # 1) Caminho principal: Gemini 3.8 Flash-Lite TTS (voz natural de estúdio + jargões de LoL!)
+            pcm_tuple: tuple[bytes, int, int] | None = None
+            gemini_err: str | None = None
+            if self._can_try_gemini_tts():
+                pcm_tuple, gemini_err, status = self._resolve_gemini_pcm(job)
+                if pcm_tuple is None and gemini_err:
+                    if status in {400, 403, 404, 429, 500, 502, 503, 504}:
+                        cooldown = 180.0 if status in {403, 404} else 60.0
+                        self._gemini_tts_cooldown_until = time.monotonic() + cooldown
+                    print(f"[AVISO VOZ] {gemini_err} -> usando fallback Edge TTS.", flush=True)
+
+            if self._interrupt_event.is_set():
+                self._queue.task_done()
+                continue
+
+            if pcm_tuple is not None:
+                self._is_speaking.set()
+                try:
+                    self._last_engine_used = f"{self.config.gemini_tts_model} ({self.config.live_voice_name})"
+                    played = self._play_pcm16_in_memory(*pcm_tuple)
+                    if not played:
+                        played = self._play_wav_short_temp_fallback(*pcm_tuple)
+                    if not played:
+                        self._last_engine_used = "windows-sapi"
+                        self._play_windows_sapi(job.text)
+                finally:
+                    self._is_speaking.clear()
+                    self._queue.task_done()
+                continue
+
+            # 2) Fallback: edge-tts em RAM (com fonética LoL BR para vozes monolíngues) -> Windows SAPI
             mp3_bytes, tts_err = self._resolve_mp3_bytes(job)
 
             if self._interrupt_event.is_set():
@@ -376,33 +866,32 @@ class JarvisSpeaker:
             self._is_speaking.set()
             try:
                 if mp3_bytes:
+                    self._last_engine_used = f"edge-tts ({self.config.voice_name})"
                     played = self._play_mp3_in_memory(mp3_bytes)
                     if not played:
                         played = self._play_mp3_short_temp_fallback(mp3_bytes)
                     if not played:
                         print("[AVISO VOZ] Reprodução MP3 falhou; usando voz nativa do Windows.", flush=True)
+                        self._last_engine_used = "windows-sapi"
                         self._play_windows_sapi(job.text)
                 else:
                     if tts_err:
                         print(f"[AVISO VOZ] {tts_err} -> usando voz nativa do Windows.", flush=True)
+                    self._last_engine_used = "windows-sapi"
                     self._play_windows_sapi(job.text)
             finally:
                 self._is_speaking.clear()
                 self._queue.task_done()
 
-    def _play_mp3_in_memory(self, mp3_bytes: bytes) -> bool:
-        """Caminho principal: decodifica MP3 na RAM (miniaudio) e toca no sounddevice (<10 ms barge-in)."""
-        decoded = decode_mp3_to_pcm16(mp3_bytes)
-        if decoded is None:
-            return False
-        pcm_bytes, sample_rate, channels = decoded
+    def _play_pcm16_in_memory(self, pcm_bytes: bytes, sample_rate: int, channels: int) -> bool:
+        """Toca PCM16 direto na RAM via sounddevice com corte imediato (<10 ms) em barge-in."""
         try:
             import sounddevice as sd
         except ImportError:
             return False
 
         scaled = scale_pcm16(pcm_bytes, self.config.voice_volume)
-        frame_bytes = channels * 2
+        frame_bytes = max(2, channels * 2)
         chunk_frames = max(512, sample_rate // 20)  # blocos de ~50 ms para corte imediato
         step = chunk_frames * frame_bytes
 
@@ -435,6 +924,27 @@ class JarvisSpeaker:
                 except Exception:
                     pass
 
+    def _play_mp3_in_memory(self, mp3_bytes: bytes) -> bool:
+        """Caminho fallback MP3: decodifica na RAM (miniaudio) e toca no sounddevice (<10 ms barge-in)."""
+        decoded = decode_mp3_to_pcm16(mp3_bytes)
+        if decoded is None:
+            return False
+        return self._play_pcm16_in_memory(*decoded)
+
+    def _play_wav_short_temp_fallback(self, pcm_bytes: bytes, sample_rate: int, channels: int) -> bool:
+        """Fallback seguro em WAV curto caso sounddevice não esteja disponível."""
+        wav_bytes = encode_pcm16_to_wav(scale_pcm16(pcm_bytes, self.config.voice_volume), sample_rate, channels)
+        fd, raw_path = tempfile.mkstemp(prefix="jv_", suffix=".wav", dir=tempfile.gettempdir())
+        os.close(fd)
+        tmp_path = Path(raw_path)
+        try:
+            tmp_path.write_bytes(wav_bytes)
+            if sys.platform == "win32":
+                return self._play_windows_mci(tmp_path, media_type="waveaudio")
+            return self._play_posix(tmp_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
     def _play_mp3_short_temp_fallback(self, mp3_bytes: bytes) -> bool:
         """Fallback seguro em arquivo curto no tempdir (evita o bug de 127 chars do MCI)."""
         fd, raw_path = tempfile.mkstemp(prefix="jv_", suffix=".mp3", dir=tempfile.gettempdir())
@@ -443,24 +953,25 @@ class JarvisSpeaker:
         try:
             tmp_path.write_bytes(mp3_bytes)
             if sys.platform == "win32":
-                return self._play_windows_mci(tmp_path)
+                return self._play_windows_mci(tmp_path, media_type="mpegvideo")
             return self._play_posix(tmp_path)
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def _play_windows_mci(self, mp3_path: Path) -> bool:
+    def _play_windows_mci(self, audio_path: Path, media_type: str = "mpegvideo") -> bool:
         import ctypes
 
         mci = ctypes.windll.winmm.mciSendStringW
         alias = f"jv_{int(time.monotonic() * 1000) % 100000}"
         buf = ctypes.create_unicode_buffer(128)
         vol = int(max(0.0, min(1.0, self.config.voice_volume)) * 1000)
-        safe_path = str(mp3_path.resolve()).replace('"', "")
+        safe_path = str(audio_path.resolve()).replace('"', "")
 
-        if mci(f'open "{safe_path}" type mpegvideo alias {alias}', None, 0, None) != 0:
+        if mci(f'open "{safe_path}" type {media_type} alias {alias}', None, 0, None) != 0:
             return False
         try:
-            mci(f"setaudio {alias} volume to {vol}", None, 0, None)
+            if media_type == "mpegvideo":
+                mci(f"setaudio {alias} volume to {vol}", None, 0, None)
             if mci(f"play {alias}", None, 0, None) != 0:
                 return False
             while not self._interrupt_event.is_set() and not self._stop_event.is_set():
@@ -477,7 +988,7 @@ class JarvisSpeaker:
         """Fallback 100% offline usando System.Speech do próprio Windows 11 (texto via stdin seguro)."""
         if sys.platform != "win32":
             return False
-        spoken = sanitize_for_tts(text)
+        spoken = sanitize_for_tts(text, apply_lol_phonetics=True)
         if not spoken:
             return False
         vol = int(max(0.0, min(1.0, self.config.voice_volume)) * 100)

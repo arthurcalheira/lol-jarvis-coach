@@ -172,13 +172,18 @@ class JarvisCoach:
         return "Captura atual em 720p e recorte do minimapa enviados. Analise a imagem agora.", cap
 
     def _print_banner(self) -> None:
+        helium_voice = (
+            f"{self.config.live_voice_name} ({self.config.gemini_tts_model})"
+            if self.config.tts_engine in {"auto", "gemini"}
+            else self.config.voice_name
+        )
         mode_str = (
-            f"LIVE INSTANTÂNEO ({self.live_session.active_model}, ~0.4s)"
-            if self._using_live_voice
-            else f"HELIUM STREAMING ({self.config.gemini_model}, voz {self.config.voice_name})"
+            f"LIVE INSTANTÂNEO ({self.live_session.active_model}, voz {self.config.live_voice_name}, ~0.4s)"
+            if self._using_live_voice and self.live_session is not None
+            else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v3.0 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v3.1 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -186,7 +191,7 @@ class JarvisCoach:
             f"Pool: Mono {self.config.main_champion} (reserva: {', '.join(self.config.backup_champions)})"
         )
         print(
-            f"  Visão 720p : {'LIGADA (2 frames wave)' if self.config.enable_vision else 'DESLIGADA'} | "
+            f"  Visão 720p : {'LIGADA (auto-trava LoL / 2 frames)' if self.config.enable_vision else 'DESLIGADA'} | "
             f"Minimapa 2 FPS: {'LIGADO' if self.config.enable_minimap_tracker else 'DESLIGADO'}"
         )
         print(f"  ChampSelect: {'LCU AUTOMÁTICO + DOSSIÊ' if self.config.enable_lcu_draft else 'DESLIGADO'}")

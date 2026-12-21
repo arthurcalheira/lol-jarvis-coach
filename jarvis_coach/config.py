@@ -85,11 +85,12 @@ class Config:
     # Modo principal: "live" (gemini-live-1 GA ~0.4s com áudio nativo) ou "helium" (streaming + TTS)
     coach_mode: str = "live"
 
-    # Modelos (dez/2026: gemini-live-1 é o modelo Live estável recomendado pela Google)
+    # Modelos (dez/2026: gemini-live-1 GA + failover automático para 503/429 no Helium)
     gemini_model: str = "gemini-helium"
+    gemini_fallback_models: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
     live_model: str = "gemini-live-1"
     live_fallback_model: str = "gemini-4-live"
-    live_voice_name: str = "Charon"
+    live_voice_name: str = "Orus"
     live_enable_google_search: bool = True
     live_enable_tools: bool = True
 
@@ -116,7 +117,11 @@ class Config:
     vad_silence_s: float = 0.75
     vad_energy_multiplier: float = 2.6
 
-    # Voz PT-BR para modo Helium / fallback
+    # Voz PT-BR para modo Helium / fallback:
+    # tts_engine="auto" usa Gemini 3.8 Flash-Lite TTS (mesma voz de estúdio, entende jargões do LoL!)
+    # com fallback automático para edge-tts (com fonética LoL BR) -> Windows 11 SAPI offline.
+    tts_engine: str = "auto"  # "auto", "gemini", "edge"
+    gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     voice_name: str = "pt-BR-AntonioNeural"
     voice_rate: str = "+14%"
     voice_volume: float = 0.85
@@ -183,13 +188,24 @@ def load_config(env_path: str | Path | None = None) -> Config:
     if minimap_side not in {"right", "left"}:
         minimap_side = "right"
 
+    tts_engine = os.environ.get("TTS_ENGINE", "auto").strip().lower()
+    if tts_engine not in {"auto", "gemini", "edge"}:
+        tts_engine = "auto"
+
+    fallback_models = tuple(
+        m.strip()
+        for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
+        if m.strip()
+    ) or ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
         coach_mode=coach_mode,
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium",
+        gemini_fallback_models=fallback_models,
         live_model=os.environ.get("LIVE_MODEL", "gemini-live-1").strip() or "gemini-live-1",
         live_fallback_model=os.environ.get("LIVE_FALLBACK_MODEL", "gemini-4-live").strip() or "gemini-4-live",
-        live_voice_name=os.environ.get("LIVE_VOICE_NAME", "Charon").strip() or "Charon",
+        live_voice_name=os.environ.get("LIVE_VOICE_NAME", "Orus").strip() or "Orus",
         live_enable_google_search=_env_bool("LIVE_ENABLE_GOOGLE_SEARCH", True),
         live_enable_tools=_env_bool("LIVE_ENABLE_TOOLS", True),
         thinking_proactive=_env_thinking("GEMINI_THINKING_PROACTIVE", "MINIMAL"),
@@ -212,6 +228,9 @@ def load_config(env_path: str | Path | None = None) -> Config:
         wake_word_required=_env_bool("WAKE_WORD_REQUIRED", True),
         vad_silence_s=_env_float("VAD_SILENCE_S", 0.75, minimum=0.35, maximum=2.0),
         vad_energy_multiplier=_env_float("VAD_ENERGY_MULTIPLIER", 2.6, minimum=1.4, maximum=8.0),
+        tts_engine=tts_engine,
+        gemini_tts_model=os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts").strip()
+        or "gemini-3.8-flash-lite-tts",
         voice_name=os.environ.get("VOICE_NAME", "pt-BR-AntonioNeural").strip() or "pt-BR-AntonioNeural",
         voice_rate=os.environ.get("VOICE_RATE", "+14%").strip() or "+14%",
         voice_volume=_env_float("VOICE_VOLUME", 0.85, minimum=0.0, maximum=1.0),

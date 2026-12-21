@@ -163,13 +163,20 @@ class GeminiBrain:
         self._ddragon = ddragon
         self._recent_calls: deque[str] = deque(maxlen=6)
         self._rate_limit_until: float = 0.0
-        self._thinking_supported: bool = True
+        self._model_cooldown_until: dict[str, float] = {}
+        self._thinking_unsupported_models: set[str] = set()
+        self._active_model: str = config.gemini_model
         self._system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             role=config.role,
             rank=config.player_rank,
             main_champion=config.main_champion,
             backup_champions=" ou ".join(config.backup_champions),
         )
+
+    @property
+    def active_model(self) -> str:
+        """Último modelo Gemini que respondeu com sucesso."""
+        return self._active_model
 
     def reset_match_memory(self) -> None:
         self._recent_calls.clear()
@@ -200,6 +207,55 @@ class GeminiBrain:
 
     def _is_rate_limited(self) -> bool:
         return time.monotonic() < self._rate_limit_until
+
+    def _candidate_models(self) -> list[str]:
+        """Ordena modelo principal + fallbacks, priorizando modelos fora de cooldown."""
+        ordered: list[str] = []
+        for model_name in (self.config.gemini_model, *self.config.gemini_fallback_models):
+            clean = (model_name or "").strip()
+            if clean and clean not in ordered:
+                ordered.append(clean)
+        now = time.monotonic()
+        ready = [m for m in ordered if now >= self._model_cooldown_until.get(m, 0.0)]
+        cooling = sorted(
+            [m for m in ordered if now < self._model_cooldown_until.get(m, 0.0)],
+            key=lambda m: self._model_cooldown_until.get(m, 0.0),
+        )
+        return ready + cooling
+
+    @staticmethod
+    def _classify_api_error(exc: Exception) -> tuple[bool, bool, bool]:
+        """Retorna (should_failover, is_rate_limit, is_thinking_error)."""
+        msg = str(exc)
+        upper = msg.upper()
+        lower = msg.lower()
+        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+
+        is_rate_limit = (
+            code == 429
+            or "429" in msg
+            or "RESOURCE_EXHAUSTED" in upper
+            or "QUOTA" in upper
+        )
+        is_unavailable = (
+            code in {404, 500, 502, 503, 504}
+            or "503" in msg
+            or "500" in msg
+            or "502" in msg
+            or "504" in msg
+            or "404" in msg
+            or "UNAVAILABLE" in upper
+            or "OVERLOADED" in upper
+            or "HIGH DEMAND" in upper
+            or "NOT_FOUND" in upper
+        )
+        is_thinking_err = (
+            "thinking" in lower
+            or code == 400
+            or "400" in msg
+            or "INVALID_ARGUMENT" in upper
+        )
+        return (is_rate_limit or is_unavailable), is_rate_limit, is_thinking_err
 
     def _build_parts(
         self,
@@ -252,28 +308,61 @@ class GeminiBrain:
 
     def _generate(self, contents: list[Any], thinking_level: str, json_mode: bool = False) -> str:
         client = self._get_client()
-        try:
-            response = client.models.generate_content(
-                model=self.config.gemini_model,
-                contents=contents,
-                config=self._make_config(thinking_level, json_mode, self._thinking_supported),
-            )
-            return (getattr(response, "text", None) or "").strip()
-        except Exception as exc:
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "QUOTA" in msg.upper():
-                self._rate_limit_until = time.monotonic() + 45.0
-                raise RuntimeError("Limite temporário da API atingido (429). Pausando avisos por 45s.") from exc
+        candidates = self._candidate_models()
+        last_exc: Exception | None = None
+        saw_rate_limit = False
 
-            if self._thinking_supported and ("thinking" in msg.lower() or "400" in msg):
-                self._thinking_supported = False
+        for idx, model_name in enumerate(candidates):
+            use_thinking = model_name not in self._thinking_unsupported_models
+            try:
                 response = client.models.generate_content(
-                    model=self.config.gemini_model,
+                    model=model_name,
                     contents=contents,
-                    config=self._make_config(thinking_level, json_mode, False),
+                    config=self._make_config(thinking_level, json_mode, use_thinking),
                 )
+                self._active_model = model_name
                 return (getattr(response, "text", None) or "").strip()
-            raise
+            except Exception as exc:
+                should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
+
+                # Erro de parâmetro thinking nesse modelo: tenta o mesmo modelo sem thinking_config.
+                if use_thinking and is_thinking_err and not should_failover:
+                    self._thinking_unsupported_models.add(model_name)
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=self._make_config(thinking_level, json_mode, False),
+                        )
+                        self._active_model = model_name
+                        return (getattr(response, "text", None) or "").strip()
+                    except Exception as exc2:
+                        exc = exc2
+                        should_failover, is_rl, _ = self._classify_api_error(exc2)
+
+                if should_failover:
+                    last_exc = exc
+                    saw_rate_limit = saw_rate_limit or is_rl
+                    cooldown = 60.0 if not is_rl else 45.0
+                    self._model_cooldown_until[model_name] = time.monotonic() + cooldown
+                    if idx + 1 < len(candidates):
+                        nxt = candidates[idx + 1]
+                        reason = "cota temporária (429)" if is_rl else "alta demanda (503)"
+                        print(f"[CÉREBRO] {model_name} com {reason} -> alternando para {nxt}...")
+                        continue
+                    break
+                raise
+
+        if saw_rate_limit:
+            self._rate_limit_until = time.monotonic() + 45.0
+            raise RuntimeError(
+                "Limite temporário da API atingido em todos os modelos (429). Pausando avisos por 45s."
+            ) from last_exc
+        self._rate_limit_until = time.monotonic() + 30.0
+        raise RuntimeError(
+            "Servidores do Gemini temporariamente sobrecarregados (503) em todos os modelos de fallback. "
+            "Tente novamente em alguns segundos."
+        ) from last_exc
 
     def _generate_stream(
         self,
@@ -281,7 +370,7 @@ class GeminiBrain:
         thinking_level: str,
         on_sentence: Callable[[str], None] | None = None,
     ) -> str:
-        """Usa generate_content_stream e dispara TTS assim que a 1ª frase fica pronta."""
+        """Usa generate_content_stream com failover automático e dispara TTS na 1ª frase."""
         client = self._get_client()
         stream_fn = getattr(client.models, "generate_content_stream", None)
         if stream_fn is None or on_sentence is None:
@@ -290,12 +379,15 @@ class GeminiBrain:
                 on_sentence(full)
             return full
 
-        def _consume(use_thinking: bool) -> str:
+        candidates = self._candidate_models()
+        last_exc: Exception | None = None
+        saw_rate_limit = False
+
+        def _consume(model_name: str, use_thinking: bool, state: dict[str, bool]) -> str:
             buf = ""
             full_parts: list[str] = []
-            emitted_any = False
             for chunk in stream_fn(
-                model=self.config.gemini_model,
+                model=model_name,
                 contents=contents,
                 config=self._make_config(thinking_level, False, use_thinking),
             ):
@@ -308,7 +400,7 @@ class GeminiBrain:
                     continue
                 ready, buf = split_ready_sentences(buf)
                 for sentence in ready:
-                    emitted_any = True
+                    state["emitted"] = True
                     on_sentence(sentence)
 
             full_text = "".join(full_parts).strip()
@@ -316,22 +408,55 @@ class GeminiBrain:
                 return ""
             tail = buf.strip()
             if tail:
+                state["emitted"] = True
                 on_sentence(tail)
-            elif not emitted_any and full_text:
+            elif not state["emitted"] and full_text:
+                state["emitted"] = True
                 on_sentence(full_text)
             return full_text
 
-        try:
-            return _consume(self._thinking_supported)
-        except Exception as exc:
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper() or "QUOTA" in msg.upper():
-                self._rate_limit_until = time.monotonic() + 45.0
-                raise RuntimeError("Limite temporário da API atingido (429).") from exc
-            if self._thinking_supported and ("thinking" in msg.lower() or "400" in msg):
-                self._thinking_supported = False
-                return _consume(False)
-            raise
+        for idx, model_name in enumerate(candidates):
+            use_thinking = model_name not in self._thinking_unsupported_models
+            state = {"emitted": False}
+            try:
+                text = _consume(model_name, use_thinking, state)
+                self._active_model = model_name
+                return text
+            except Exception as exc:
+                if state["emitted"]:
+                    raise
+                should_failover, is_rl, is_thinking_err = self._classify_api_error(exc)
+
+                if use_thinking and is_thinking_err and not should_failover:
+                    self._thinking_unsupported_models.add(model_name)
+                    try:
+                        text = _consume(model_name, False, state)
+                        self._active_model = model_name
+                        return text
+                    except Exception as exc2:
+                        if state["emitted"]:
+                            raise
+                        exc = exc2
+                        should_failover, is_rl, _ = self._classify_api_error(exc2)
+
+                if should_failover:
+                    last_exc = exc
+                    saw_rate_limit = saw_rate_limit or is_rl
+                    cooldown = 60.0 if not is_rl else 45.0
+                    self._model_cooldown_until[model_name] = time.monotonic() + cooldown
+                    if idx + 1 < len(candidates):
+                        nxt = candidates[idx + 1]
+                        reason = "cota temporária (429)" if is_rl else "alta demanda (503)"
+                        print(f"[CÉREBRO] {model_name} com {reason} -> alternando para {nxt}...")
+                        continue
+                    break
+                raise
+
+        if saw_rate_limit:
+            self._rate_limit_until = time.monotonic() + 45.0
+            raise RuntimeError("Limite temporário da API atingido em todos os modelos (429).") from last_exc
+        self._rate_limit_until = time.monotonic() + 30.0
+        raise RuntimeError("Servidores do Gemini temporariamente sobrecarregados (503).") from last_exc
 
     def proactive_check(
         self,

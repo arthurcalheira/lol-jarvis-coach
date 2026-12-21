@@ -270,14 +270,22 @@ def run_simulation(config: Config, speak: bool = True) -> None:
                 continue
             obj_text = engine.objectives.summary_text(snap.game_time_s)
             t0 = time.monotonic()
-            decision = brain.proactive_check(snap, trigger, obj_text, capture=None)
+            try:
+                decision = brain.proactive_check(snap, trigger, obj_text, capture=None, force_speak=False)
+            except Exception as exc:
+                print(f"  [AVISO] Falha temporária na API do Gemini: {exc}\n")
+                continue
             dt_ms = int((time.monotonic() - t0) * 1000)
-            print(f"  Jarvis ({dt_ms} ms | {'FALAR' if decision.speak else 'SILÊNCIO'}): {decision.text or '(ficou calado)'}\n")
+            model_tag = brain.active_model
+            print(
+                f"  Jarvis ({dt_ms} ms | {model_tag} | {'FALAR' if decision.speak else 'SILÊNCIO'}): "
+                f"{decision.text or '(ficou calado)'}\n"
+            )
             if decision.speak:
                 engine.mark_spoken(snap.game_time_s)
                 if speaker is not None:
                     speaker.speak(decision.text)
-                    speaker.wait_idle(timeout_s=12.0)
+                    speaker.wait_idle(timeout_s=15.0)
     finally:
         if speaker is not None:
             speaker.close()

@@ -7,7 +7,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from jarvis_coach.screen import ScreenCapturer, compute_motion_score, crop_and_encode
+from jarvis_coach.screen import ScreenCapturer, compute_motion_score, crop_and_encode, select_target_region
 
 
 class TestScreenCapture(unittest.TestCase):
@@ -61,6 +61,30 @@ class TestScreenCapture(unittest.TestCase):
         self.assertGreater(cap_pair.motion_score, 2.0)
         prev_im = Image.open(io.BytesIO(cap_pair.prev_lane_jpeg or b""))
         self.assertEqual(prev_im.size[0], 960)
+
+    def test_dual_monitor_select_target_region(self) -> None:
+        # Setup clássico com Monitor 2 à esquerda (X negativo) listado antes do Principal (0, 0)
+        monitors = [
+            {"left": -1920, "top": 0, "width": 3200, "height": 1080},  # monitors[0]: desktop combinado (NUNCA usar!)
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080},  # monitors[1]: monitor secundário
+            {"left": 0, "top": 0, "width": 1280, "height": 720},       # monitors[2]: monitor PRINCIPAL
+        ]
+
+        # Sem LoL aberto -> prioriza automaticamente o Monitor Principal (0, 0)
+        reg_primary = select_target_region(monitors, monitor_index=1, lol_rect=None)
+        self.assertEqual(reg_primary, {"left": 0, "top": 0, "width": 1280, "height": 720})
+
+        # LoL aberto em janela/sem moldura no Monitor Principal -> trava na janela exata
+        reg_lol_main = select_target_region(monitors, monitor_index=1, lol_rect=(0, 0, 1280, 720))
+        self.assertEqual(reg_lol_main, {"left": 0, "top": 0, "width": 1280, "height": 720})
+
+        # LoL aberto no Monitor 2 (X negativo) -> acompanha a janela automaticamente!
+        reg_lol_sec = select_target_region(monitors, monitor_index=1, lol_rect=(-1920, 0, -640, 720))
+        self.assertEqual(reg_lol_sec, {"left": -1920, "top": 0, "width": 1280, "height": 720})
+
+        # Janela minimizada do Windows (-32000) -> ignora e cai limpo para o Monitor Principal
+        reg_minimized = select_target_region(monitors, monitor_index=1, lol_rect=(-32000, -32000, -31840, -31972))
+        self.assertEqual(reg_minimized, {"left": 0, "top": 0, "width": 1280, "height": 720})
 
     def test_capturer_close_is_safe_without_handles(self) -> None:
         sc = ScreenCapturer()

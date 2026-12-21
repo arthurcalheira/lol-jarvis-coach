@@ -185,7 +185,7 @@ class TestBrain(unittest.TestCase):
         brief = brain.build_pregame_scouting_brief(draft)
         self.assertTrue(len(brief) > 10)
 
-    def test_postgame_report_and_fallback_and_rate_limit(self) -> None:
+    def test_postgame_report_and_rate_limit_all_models_down(self) -> None:
         report_json = (
             '{"resumo_voz": "Bom farm no mid. Na próxima partida, empurre antes do dragão.",'
             '"o_que_foi_bem": ["CS consistente"],'
@@ -199,13 +199,66 @@ class TestBrain(unittest.TestCase):
         self.assertIn("dragão", spoken.lower())
         self.assertIn("# Relatório Pós-Jogo", md)
 
-        rate_models = _FakeModels("", fail_once_with=RuntimeError("429 RESOURCE_EXHAUSTED"))
-        brain_rl = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=rate_models))
+        # Quando TODOS os modelos falham com 429, levanta RuntimeError e pausa proativos
+        class _Always429Models:
+            def __init__(self) -> None:
+                self.tried: list[str] = []
+
+            def generate_content(self, model: str, contents, config):
+                self.tried.append(model)
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        always_429 = _Always429Models()
+        brain_rl = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=always_429))
         with self.assertRaises(RuntimeError):
             brain_rl.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=False), "Dragões 0x0")
+        self.assertEqual(always_429.tried, ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"])
         self.assertFalse(
             brain_rl.proactive_check(snap, CoachTrigger("WAVE_CHECK", "Check", needs_vision=False), "Dragões 0x0").speak
         )
+
+    def test_503_automatic_failover_chain_and_cooldown(self) -> None:
+        class _FailoverModels:
+            def __init__(self) -> None:
+                self.tried: list[str] = []
+
+            def generate_content(self, model: str, contents, config):
+                self.tried.append(model)
+                if model == "gemini-helium":
+                    raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+                if model == "gemini-3.8-flash":
+                    raise RuntimeError("503 UNAVAILABLE: high demand")
+                return SimpleNamespace(
+                    text='{"falar": true, "prioridade": "alta", "fala": "Crash na wave de canhão e volta base."}'
+                )
+
+            def generate_content_stream(self, model: str, contents, config):
+                self.tried.append(f"stream:{model}")
+                if model == "gemini-helium":
+                    raise RuntimeError("503 UNAVAILABLE")
+                yield SimpleNamespace(text="Empurra a wave agora e pega o Cetro Vampírico.")
+
+        fm = _FailoverModels()
+        cfg = Config(
+            gemini_api_key="AIzaFake",
+            gemini_model="gemini-helium",
+            gemini_fallback_models=("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+        )
+        brain = GeminiBrain(cfg, client=SimpleNamespace(models=fm))
+        snap = parse_allgamedata(_build_payload(275.0, 6, 950, 760, 960, 42, (1, 0, 0), my_champion="Irelia"))
+        assert snap is not None
+
+        dec = brain.proactive_check(snap, CoachTrigger("CANNON_RECALL_WINDOW", "Recall 900g", needs_vision=False), "Dragões 0x0")
+        self.assertTrue(dec.speak)
+        self.assertEqual(brain.active_model, "gemini-3.5-flash-lite")
+        self.assertEqual(fm.tried, ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"])
+
+        # Na próxima chamada, modelos em cooldown são pulados -> vai direto no saudável!
+        emitted: list[str] = []
+        reply = brain.answer_voice_question(b"RIFF", snap, "Dragões 0x0", on_sentence=emitted.append)
+        self.assertIn("Cetro Vampírico", reply)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(fm.tried[-1], "stream:gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

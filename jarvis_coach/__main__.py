@@ -1,4 +1,4 @@
-"""Interface de linha de comando do LoL Jarvis Coach v2."""
+"""Interface de linha de comando do LoL Jarvis Coach v3.1."""
 
 from __future__ import annotations
 
@@ -14,24 +14,33 @@ from .config import load_config
 from .live_brain import GeminiLiveSession
 from .screen import ScreenCapturer
 from .simulator import run_local_benchmark, run_simulation
-from .voice import JarvisSpeaker
+from .voice import CURATED_JARVIS_VOICES, JarvisSpeaker, list_gemini_ptbr_voices
 from .window_focus import enable_windows_dpi_awareness
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jarvis_coach",
-        description="LoL Jarvis Coach v3 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
+        description="LoL Jarvis Coach v3.1 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
     )
     parser.add_argument("--version", action="version", version=f"lol-jarvis-coach {__version__}")
     parser.add_argument("--env", default=None, help="Caminho alternativo para o arquivo .env")
     parser.add_argument("--mode", choices=["live", "helium"], default=None, help="Sobrescreve COACH_MODE do .env")
-    parser.add_argument("--test-voice", action="store_true", help="Testa a voz PT-BR em RAM (edge-tts/SAPI)")
+    parser.add_argument(
+        "--list-voices",
+        action="store_true",
+        help="Lista as melhores vozes estilo Jarvis + vozes nativas pt-BR do Google (Live e Gemini 3.8 TTS)",
+    )
+    parser.add_argument(
+        "--test-voice",
+        action="store_true",
+        help="Testa a voz PT-BR com jargões do LoL (Gemini 3.8 TTS -> Edge TTS -> SAPI)",
+    )
     parser.add_argument("--test-live", action="store_true", help="Testa conexão e latência em ms do Gemini Live 1")
     parser.add_argument(
         "--test-capture",
         action="store_true",
-        help="Tira um print 720p de teste e salva debug_lane.jpg + debug_minimap.jpg",
+        help="Lista monitores, tira um print 720p do monitor principal/janela do LoL e salva debug_lane.jpg + debug_minimap.jpg",
     )
     parser.add_argument(
         "--test-mic",
@@ -42,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--simulate",
         action="store_true",
-        help="Simula uma partida Mid (Ahri vs Yasuo) usando sua chave da API sem precisar abrir o LoL",
+        help="Simula uma partida Mid (Mono Irelia vs Yasuo) usando sua chave da API sem precisar abrir o LoL",
     )
     parser.add_argument("--no-audio", action="store_true", help="Na simulação, apenas imprime sem tocar áudio")
 
@@ -57,15 +66,41 @@ def main(argv: list[str] | None = None) -> int:
         run_local_benchmark()
         return 0
 
+    if args.list_voices:
+        print("=== VOZES RECOMENDADAS ESTILO JARVIS (funcionam no Gemini Live 1 e no Gemini 3.8 TTS) ===")
+        for name, desc in CURATED_JARVIS_VOICES:
+            marker = "  <-- ATUAL" if name.lower() == config.live_voice_name.lower() else ""
+            print(f"  - {name:<10} : {desc}{marker}")
+        print("\nPara trocar, edite LIVE_VOICE_NAME=<nome_ou_id> no arquivo .env.")
+        if config.has_valid_api_key:
+            print("\nConsultando biblioteca estendida de vozes nativas pt-BR do Google...")
+            voices, err = list_gemini_ptbr_voices(config.gemini_api_key, page_size=50)
+            if err:
+                print(f"  [AVISO] Não foi possível listar vozes estendidas agora: {err}")
+            elif voices:
+                print(f"  Encontradas {len(voices)} vozes nativas pt-BR (mostrando até 25):")
+                for v in voices[:25]:
+                    extra = " | ".join(p for p in (v["gender"], v["description"]) if p)
+                    print(f"  - {v['id']:<28} {extra}")
+                print("  Dica: qualquer ID acima pode ser colado em LIVE_VOICE_NAME no .env!")
+        else:
+            print("\n[DICA] Configure GEMINI_API_KEY no .env para listar também as 107 vozes nativas pt-BR do Google.")
+        return 0
+
     if args.test_voice:
-        print(f"Testando voz '{config.voice_name}' (ritmo {config.voice_rate}, áudio 100% em RAM)...")
+        print(
+            f"Testando voz PT-BR com jargões de LoL "
+            f"(motor={config.tts_engine}, voz Gemini={config.live_voice_name}, fallback Edge={config.voice_name})..."
+        )
         speaker = JarvisSpeaker(config)
         try:
             speaker.speak(
-                "Jarvis online. Dragão em cinquenta segundos, empurra a wave do mid agora e garante prioridade."
+                f"{config.main_champion}, empilha quatro stacks, faz slow push na wave de canhão "
+                "e volta base pro Cetro Vampírico antes do gank e do spike de BORK."
             )
-            speaker.wait_idle(timeout_s=15.0)
-            print("Teste de voz concluído.")
+            speaker.wait_idle(timeout_s=18.0)
+            engine_tag = speaker.last_engine_used or "desconhecido"
+            print(f"Teste de voz concluído (motor usado: {engine_tag}).")
         finally:
             speaker.close()
         return 0
@@ -92,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[AVISO] Live indisponível ({session.fatal_error}). O Jarvis usará o modo Helium automaticamente.")
                 return 1
             session.prompt_speech(
-                "Diga em 1 frase curta em português do Brasil: Jarvis conectado no modo instantâneo, pronto para o Mid."
+                f"Diga em 1 frase curta em português do Brasil natural com jargões de LoL: "
+                f"Jarvis conectado. {config.main_champion}, empilha quatro stacks e prepara o slow push "
+                f"da wave de canhão antes do gank."
             )
             deadline = time.monotonic() + 12.0
             while time.monotonic() < deadline and (not done or session.is_speaking):
@@ -111,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
             lane_max_width=config.lane_max_width,
         )
         try:
+            print("Monitores detectados:")
+            for line in cap.describe_capture_target():
+                print(line)
             saved = cap.save_debug_images(config.base_dir)
         finally:
             cap.close()
@@ -142,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                 capture=None,
                 on_sentence=lambda s: speaker.speak(s, interrupt=False),
             )
-            print(f"Jarvis: {reply}")
+            print(f"Jarvis ({brain.active_model}): {reply}")
             speaker.wait_idle(timeout_s=15.0)
         finally:
             speaker.close()

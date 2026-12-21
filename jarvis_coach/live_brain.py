@@ -23,6 +23,63 @@ from .config import Config
 from .screen import ScreenCapture
 from .voice import LivePCMPlayer
 
+LOL_BR_CUSTOM_VOCABULARY: tuple[str, ...] = (
+    "Jarvis",
+    "Irelia",
+    "Akali",
+    "Ahri",
+    "Yasuo",
+    "Yone",
+    "Zed",
+    "Syndra",
+    "Orianna",
+    "Viktor",
+    "LeBlanc",
+    "Hwei",
+    "Lee Sin",
+    "Viego",
+    "wave",
+    "slow push",
+    "fast push",
+    "freeze",
+    "freezar",
+    "crash",
+    "crashar",
+    "recall",
+    "prio",
+    "gank",
+    "gankar",
+    "ward",
+    "wardar",
+    "pink ward",
+    "roam",
+    "roaming",
+    "spike",
+    "BORK",
+    "Cetro Vampírico",
+    "Espada do Rei Destruído",
+    "canhão",
+    "dive",
+    "daivar",
+    "all-in",
+    "trade",
+    "stacks",
+    "pickoff",
+    "side lane",
+    "split push",
+    "smite",
+    "ignite",
+    "teleporte",
+    "flash",
+    "jungler",
+    "matchup",
+    "Larvas do Vazio",
+    "Arauto",
+    "Barão",
+    "Dragão",
+    "Ancião",
+)
+
 LIVE_SYSTEM_PROMPT_TEMPLATE = """\
 RESPOND IN PORTUGUESE (BRAZIL). YOU MUST RESPOND UNMISTAKABLY IN BRAZILIAN PORTUGUESE.
 
@@ -38,12 +95,13 @@ ele joga de {backup_champions}.
 (Irelia: 4 stacks de passiva com Q, kill window nv2, freeze/pull pra pista longa de Q, recall 900g Cetro Vampírico e spike de BORK; \
 Akali: preservar vida nv1-2, guardar W contra gank, spike nv6; Ahri: prio de wave com Q, guardar E contra dashes, roam nv6).
 
-VOZ E PERSONALIDADE (JARVIS + PRO COACH):
+VOZ, PRONÚNCIA E PERSONALIDADE (JARVIS + PRO COACH):
 - Fale em português do Brasil com tom calmo, firme, cirúrgico e ágil — estilo Jarvis do Homem de Ferro.
 - NUNCA use saudações ("Olá", "Oi", "Tudo bem?"), nem clichês genéricos ("farme bem", "cuidado"). Vá direto à call.
 - Seja ultra-conciso: NO MÁXIMO 1 a 2 frases curtas (até ~25 palavras), ritmo natural e direto.
-- Use termos reais do LoL BR: wave, puxar, crashar, freezar, slow push, tempo, recall, prio, gank, \
-ward, roam, spike, canhão, side, dragão, larvas, arauto, barão.
+- Pronuncie jargões de LoL exatamente como jogadores brasileiros falam no Discord: pronúncia natural em inglês para \
+wave, slow push, freeze, crash, recall, gank, ward, roam, spike, dive, side, trade, stack, BORK; e verbos naturais \
+aportuguesados como freezar, crashar, gankar, wardar, daivar. Nunca soletre siglas nem fale de forma robótica.
 
 MÉTODO DE LEITURA CHALLENGER NO MID:
 - Sempre conecte: Estado da Wave -> Wave de Canhão / Ouro pro próximo item -> Lado do Jungler -> Objetivo.
@@ -98,6 +156,7 @@ def build_live_connect_config(
     resumption_handle: str | None = None,
     include_tools: bool = True,
     include_search: bool = True,
+    include_custom_vocab: bool = True,
 ) -> Any:
     """Monta `types.LiveConnectConfig` respeitando diferenças entre live-1, 4-live e 3.8-live."""
     from google.genai import types
@@ -109,7 +168,7 @@ def build_live_connect_config(
         backup_champions=" ou ".join(config.backup_champions),
     )
 
-    # speech_config com voz masculina Jarvis (Charon padrão) + idioma pt-BR
+    # speech_config com voz masculina Jarvis (Orus padrão ou voz Extended pt-BR) + idioma pt-BR
     prebuilt = types.PrebuiltVoiceConfig(voice_name=config.live_voice_name)
     voice_cfg = types.VoiceConfig(prebuilt_voice_config=prebuilt)
     try:
@@ -117,20 +176,30 @@ def build_live_connect_config(
     except Exception:
         speech_cfg = types.SpeechConfig(voice_config=voice_cfg)
 
+    is_modern_live = ("live-1" in model_id) or ("4-live" in model_id)
+
+    # Vocabulário customizado de LoL BR melhora reconhecimento de voz do jogador no gemini-live-1
+    input_tr_cfg: Any
+    if is_modern_live and include_custom_vocab:
+        try:
+            input_tr_cfg = types.AudioTranscriptionConfig(custom_vocabulary=list(LOL_BR_CUSTOM_VOCABULARY))
+        except Exception:
+            input_tr_cfg = types.AudioTranscriptionConfig()
+    else:
+        input_tr_cfg = types.AudioTranscriptionConfig()
+
     kwargs: dict[str, Any] = {
         "response_modalities": ["AUDIO"],
         "system_instruction": sys_prompt,
         "speech_config": speech_cfg,
         "output_audio_transcription": types.AudioTranscriptionConfig(),
-        "input_audio_transcription": types.AudioTranscriptionConfig(),
+        "input_audio_transcription": input_tr_cfg,
         "context_window_compression": types.ContextWindowCompressionConfig(
             trigger_tokens=80_000,
             sliding_window=types.SlidingWindow(target_tokens=40_000),
         ),
         "session_resumption": types.SessionResumptionConfig(handle=resumption_handle),
     }
-
-    is_modern_live = ("live-1" in model_id) or ("4-live" in model_id)
 
     # CRÍTICO (docs Google Dez/2026): enviar thinking_level=MINIMAL apenas no gemini-live-1 e gemini-4-live
     # (gemini-3.8-live retorna erro 1007 se receber thinking_level).
@@ -353,6 +422,7 @@ class GeminiLiveSession:
 
         model_idx = 0
         consecutive_failures = 0
+        allow_custom_vocab = True
         allow_search = bool(self.config.live_enable_google_search)
         allow_tools = bool(self.config.live_enable_tools and self.tool_handlers)
 
@@ -365,6 +435,7 @@ class GeminiLiveSession:
                 self._resumption_handle,
                 include_tools=allow_tools,
                 include_search=allow_search,
+                include_custom_vocab=allow_custom_vocab,
             )
 
             try:
@@ -402,8 +473,13 @@ class GeminiLiveSession:
                 err_low = err_txt.lower()
                 consecutive_failures += 1
 
-                # Se 1007 / invalid argument por conta de search/tools, degrada suavemente antes de trocar modelo
+                # Se 1007 / invalid argument por conta de vocab/search/tools, degrada suavemente antes de trocar modelo
                 if "1007" in err_txt or "invalid" in err_low:
+                    if allow_custom_vocab:
+                        allow_custom_vocab = False
+                        self._resumption_handle = None
+                        self._emit_status("Ajustando sessão Live (transcrição padrão de voz)...")
+                        continue
                     if allow_search:
                         allow_search = False
                         self._resumption_handle = None

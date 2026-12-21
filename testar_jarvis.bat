@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo ========================================================
-echo   Diagnostico Completo - LoL Jarvis Coach v3.0
+echo   Diagnostico Completo - LoL Jarvis Coach v3.1
 echo ========================================================
 echo.
 echo [1/4] Benchmark local de CPU/ms (confere impacto zero nos FPS)...
@@ -25,7 +25,7 @@ if errorlevel 1 (
     ".venv\Scripts\python.exe" -m jarvis_coach --test-voice
 )
 echo.
-echo [4/4] Rodando simulacao Mid (Ahri vs Yasuo) com Gemini Helium...
+echo [4/4] Rodando simulacao Mid (Irelia vs Yasuo) com failover automatico...
 ".venv\Scripts\python.exe" -m jarvis_coach --simulate
 echo.
 echo Diagnostico finalizado!
