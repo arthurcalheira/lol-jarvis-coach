@@ -69,6 +69,11 @@ class TestClaude(unittest.TestCase):
             config = load_config(Path(tmp) / ".env")
             self.assertEqual((config.claude_api_key, config.claude_effort), ("", "medium"))
 
+    def test_model_can_be_chosen_by_nickname(self) -> None:
+        for value, expected in (("", "claude-opus-5-6"), ("Sonnet", "claude-sonnet-5-6"), ("claude-opus-5-5", "claude-opus-5-5")):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"JARVIS_CLAUDE_MODEL": value}, clear=True):
+                self.assertEqual(load_config(Path(tmp) / ".env").claude_model, expected)
+
     def test_request_and_answer(self) -> None:
         server = _Server(_reply())
         brain, logs, gemini = self._brain(server)
@@ -81,6 +86,7 @@ class TestClaude(unittest.TestCase):
         body = json.loads(request.data)
         self.assertEqual([b["type"] for b in body["messages"][0]["content"]], ["image", "image", "text"])
         self.assertIn("CONTEXTO", body["messages"][0]["content"][-1]["text"])
+        self.assertIn("COMO PENSAR O MACRO", body["system"][0]["text"])
         self.assertNotIn("CONTEXTO", body["system"][0]["text"])  # o que muda fica fora do cache
         for forbidden in ("temperature", "top_p", "thinking", "tool_choice"):
             self.assertNotIn(forbidden, body)

@@ -8,6 +8,8 @@ from pathlib import Path
 
 VALID_THINKING_LEVELS = {"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}
 VALID_ROLES = {"MID", "TOP", "JUNGLE", "ADC", "SUP"}
+# Apelidos para o jogador não precisar decorar o nome técnico do modelo.
+CLAUDE_ALIASES = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
 VALID_COACH_MODES = {"live", "helium"}
 
 
@@ -216,6 +218,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
     if tts_engine not in {"auto", "gemini", "edge"}:
         tts_engine = "auto"
 
+    claude_model = os.environ.get("JARVIS_CLAUDE_MODEL", "").strip() or "opus"
     claude_effort = os.environ.get("JARVIS_CLAUDE_EFFORT", "medium").strip().lower()
     if claude_effort not in {"low", "medium", "high", "xhigh", "max"}:
         claude_effort = "medium"
@@ -245,7 +248,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         thinking_strategist=_env_thinking("GEMINI_THINKING_STRATEGIST", "HIGH"),
         strategist_interval_s=_env_int("STRATEGIST_INTERVAL_S", 90, minimum=45),
         claude_api_key=os.environ.get("JARVIS_CLAUDE_API_KEY", "").strip(),
-        claude_model=os.environ.get("JARVIS_CLAUDE_MODEL", "").strip() or "claude-opus-5-6",
+        claude_model=CLAUDE_ALIASES.get(claude_model.lower(), claude_model),
         claude_effort=claude_effort,
         claude_max_usd_per_match=_env_float("JARVIS_CLAUDE_MAX_USD_PER_MATCH", 1.0, minimum=0.0),
         role=role,

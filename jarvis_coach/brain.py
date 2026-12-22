@@ -24,6 +24,7 @@ from .facts import contradiction, is_generic
 from .lcu import DraftSnapshot
 from .live_api import GameSnapshot
 from .mid_knowledge import analyze_draft_for_pool
+from .macro_guide import PRINCIPLES
 from .prompts import GAME_PLAN_RULES, build_match_context
 from .screen import ScreenCapture
 from .strategist import PLAN_SCHEMA, STRATEGIST_FORMAT, STRATEGIST_SYSTEM, StrategicPlan, conditions_text, parse_plan
@@ -587,6 +588,7 @@ class GeminiBrain:
             role=self.config.role,
             rank=self.config.player_rank,
             main_champion=self.config.main_champion,
+            principles=PRINCIPLES,
             game_plan_rules=GAME_PLAN_RULES,
             conditions=conditions_text(),
         )

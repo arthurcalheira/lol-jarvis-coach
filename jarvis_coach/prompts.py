@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from .ddragon import DataDragonClient
 from .facts import situation
+from . import macro_guide
 from .live_api import GameSnapshot
 from .mid_knowledge import analyze_matchup_and_threats
 
@@ -62,6 +63,9 @@ def build_match_context(
     intel = analyze_matchup_and_threats(snap, ddragon=ddragon)
     if intel:
         parts.append(f"INTELIGÊNCIA TÁTICA MID:\n{intel}")
+    guide = macro_guide.render(snap)
+    if guide:
+        parts.append(guide)
     if analysis:
         parts.append(analysis)
     if match_memory:

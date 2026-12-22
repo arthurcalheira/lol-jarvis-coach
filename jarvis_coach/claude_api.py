@@ -23,7 +23,12 @@ INPUT_RESERVE_TOKENS = 12_000
 
 # US$ por 1 milhão de tokens (entrada, saída). Modelo desconhecido conta pelo preço mais alto.
 PRICES = {"claude-fable": (10.0, 50.0), "claude-opus": (5.0, 25.0), "claude-sonnet": (3.0, 15.0), "claude-haiku": (1.0, 5.0)}
-EXACT_PRICES = {"claude-opus-5-6": (4.0, 20.0), "claude-sonnet-5-6": (2.0, 10.0), "claude-fable-5-2": (8.0, 40.0)}
+EXACT_PRICES = {
+    "claude-opus-5-6": (4.0, 20.0),
+    "claude-sonnet-5-6": (2.0, 10.0),
+    "claude-fable-5-2": (8.0, 40.0),
+    "claude-haiku-5-5": (0.1, 0.5),
+}
 UNKNOWN_PRICE = (10.0, 50.0)
 
 # Erros que não se resolvem sozinhos: insistir a cada 90s só encheria o log.

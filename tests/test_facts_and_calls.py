@@ -15,8 +15,10 @@ from match5 import ENEMIES, kill, match, tower  # noqa: E402
 
 from jarvis_coach.config import Config  # noqa: E402
 from jarvis_coach.facts import contradiction, is_generic, read_towers, situation  # noqa: E402
+from jarvis_coach.macro_guide import render  # noqa: E402
 from jarvis_coach.match_log import MatchLog  # noqa: E402
 from jarvis_coach.match_memory import MatchMemory  # noqa: E402
+from jarvis_coach.prompts import build_match_context  # noqa: E402
 from jarvis_coach.strategist import CONDITIONS, Strategist, parse_plan  # noqa: E402
 from jarvis_coach.team_read import TeamReader  # noqa: E402
 from jarvis_coach.triggers import TriggerEngine  # noqa: E402
@@ -127,6 +129,30 @@ class TestReadyCalls(unittest.TestCase):
                 spoken[trigger.kind] = spoken.get(trigger.kind, 0) + 1
                 engine.mark_spoken(t)
         self.assertGreaterEqual(len(spoken), 8, spoken)
+
+
+class TestMacroGuide(unittest.TestCase):
+    def test_only_the_current_phase_is_sent(self) -> None:
+        early, mid, late = render(match(400)), render(match(1200)), render(match(2100))
+        self.assertIn("FASE DE ROTAS", early)
+        self.assertNotIn("Barão", early)
+        self.assertIn("MEIO DE JOGO", mid)
+        self.assertIn("Irelia:", mid)
+        self.assertIn("FIM DE JOGO", late)
+        for text in (mid, late):
+            self.assertNotIn("FASE DE ROTAS", text)
+            for word in ("freez", "slow push", "nível 6"):
+                self.assertNotIn(word, text.lower())
+
+    def test_numbers_and_open_base(self) -> None:
+        self.assertIn("gente a mais", render(match(1500, {"I0": 20, "I1": 20})))
+        self.assertIn("gente a menos", render(match(1500, {"A1": 20, "A2": 20})))
+        self.assertNotIn("objetivo ou torre já", render(match(1500, {"Eu": 20, "I0": 20, "I1": 20, "I2": 20})))
+        events = [BOT_T1, BOT_T2, tower(95, 1000, "Turret_T2_R_01_A")]
+        self.assertIn("base inimiga está aberta pelo BOT", render(match(2100, events=events)))
+
+    def test_guide_reaches_every_brain(self) -> None:
+        self.assertIn("GUIA DE MACRO PARA ESTE MOMENTO", build_match_context(match(1500)))
 
 
 class TestStrategist(unittest.TestCase):

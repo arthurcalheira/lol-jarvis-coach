@@ -47,6 +47,7 @@ está sendo pego sozinho, o que o inimigo vai querer fazer e como o jogador, soz
 Você vai demorar para responder e o jogo não para. Então prepare calls para o que está PRESTES a acontecer, cada uma \
 com a condição em que ela deve ser solta. O sistema confere a condição e fala a frase no momento certo.
 
+{principles}
 {game_plan_rules}
 CONDIÇÕES ACEITAS em "quando":
 {conditions}
@@ -58,6 +59,8 @@ já te matou duas vezes: não troca com ele, chama o Viego e leva a torre do bot
 - Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
 - Não escreva segundos nem quantidades de ouro na fala: elas envelhecem até a hora de falar.
 - A fala precisa ser verdadeira quando a condição acontecer. Não descreva como atual algo que pode ter mudado.
+- Compare o nível. FRACO: "Joguem em volta do dragão e tomem cuidado com o Darius." FORTE: "O Darius está sozinho no top: ele não chega no dragão. Empurra o mid e desce com o Viego agora."
+- Prefira condições diferentes entre si, para haver call pronta tanto se a próxima luta der certo quanto se der errado.
 - Uma call ótima vale mais que quatro medianas. Se não houver nada bom, devolva a lista vazia.
 """
 

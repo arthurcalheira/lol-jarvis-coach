@@ -1,10 +1,10 @@
-# LoL Jarvis Coach v4.2
+# LoL Jarvis Coach v4.3
 
 Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvis do Homem de Ferro** com leitura tática de **Mid Lane Challenger** — projetado para rodar no **Windows 11 sem placa de vídeo dedicada (720p a 60 FPS)** usando pouca CPU e RAM e **custo R$ 0** no Free Tier do Google AI Studio.
 
 ---
 
-## O que o Jarvis v4.2 faz por você
+## O que o Jarvis v4.3 faz por você
 
 - **Voz natural de estúdio com jargões de LoL BR (`gemini-live-1` GA + `gemini-3.8-flash-lite-tts` — R$ 0):**
   - No modo Live (`~0,4s` TTFA), usa a voz **`Orus`** (ou qualquer uma das **107 vozes nativas `pt-BR`** via `--list-voices`) com **barge-in real (<10 ms)** e vocabulário customizado de LoL BR para entender e pronunciar termos como *wave, slow push, freeze, gank, ward, roam, spike, BORK, Cetro Vampírico* com naturalidade de Discord.
@@ -16,6 +16,8 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
   - Calcula o **relógio exato de waves e Waves de Canhão (Season 2026)**, janela do **1º gank (02:20–02:55)**, alerta imediato quando o **Mid inimigo bate nível 6 antes de você**, **próximo item / ouro exato que falta** baseado nos componentes do seu inventário, contra-itemização (RM/Armadura/anti-cura) e **troca Mid → Side lane** quando cai a primeira torre do Bot.
 - **Calls prontas, sem IA no meio:** morte, luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
 - **Estrategista em segundo plano:** o Gemini Helium com raciocínio alto lê a partida inteira a cada ~90 s (quem carrega, quem é pego sozinho, se a vantagem cresce ou some) e deixa calls de macro preparadas, cada uma com sua condição. O programa solta a frase quando a condição acontece. Opcional e **pago**: colando uma chave da Anthropic em `JARVIS_CLAUDE_API_KEY` no `.env`, o Claude faz essa análise no lugar do Gemini, com limite de gasto por partida (`JARVIS_CLAUDE_MAX_USD_PER_MATCH`, padrão US$ 1). Se ele falhar ou o limite acabar, o Gemini assume.
+- **Escolher quem faz a análise de macro:** sem chave do Claude, é o Gemini Helium (grátis). Com a chave, `JARVIS_CLAUDE_MODEL=opus` ou `sonnet` no `.env`. A tela de abertura mostra qual está ativo.
+- **Guia de macro por situação:** o Jarvis recebe só as regras que valem agora: fase do jogo, time na frente ou atrás, gente a mais ou a menos, base aberta e o papel do seu campeão.
 - **Filtro de fatos:** resposta de IA que contradiz o jogo ("recua" com você morto, "defende a base" com as torres de pé) é barrada antes de ser falada nos avisos automáticos.
 - **Memória da partida inteira:** quem te matou e quantas vezes, lutas ganhas e perdidas, objetivos, torres, itens fechados, onde o jungler foi visto e o que vocês conversaram. Se a conexão cair ou o Jarvis for reiniciado, os acontecimentos voltam sozinhos. Pode perguntar: *"quantas vezes o Yasuo me matou?"*
 - **Sabe em que fase o jogo está:** freeze, recall de canhão e nível 6 só existem na fase de rotas. Depois da 1ª torre do Mid (ou dos 14 min) as calls viram macro: agrupar, disputar ou ceder objetivo, side lane, death timers.

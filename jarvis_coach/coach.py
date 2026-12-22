@@ -250,7 +250,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.2 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.3 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -261,6 +261,13 @@ class JarvisCoach:
             f"  Visão 720p : {'LIGADA (auto-trava LoL / 2 frames)' if self.config.enable_vision else 'DESLIGADA'} | "
             f"Minimapa 2 FPS: {'LIGADO' if self.config.enable_minimap_tracker else 'DESLIGADO'}"
         )
+        if not self.config.enable_strategist:
+            strategist = "DESLIGADO"
+        elif self.brain.claude.configured:
+            strategist = f"{self.config.claude_model} (até US$ {self.config.claude_max_usd_per_match:.2f} por partida)"
+        else:
+            strategist = f"{self.config.strategist_model} (grátis, raciocínio {self.config.thinking_strategist})"
+        print(f"  Estrategista: {strategist}")
         print(f"  ChampSelect: {'LCU AUTOMÁTICO + DOSSIÊ' if self.config.enable_lcu_draft else 'DESLIGADO'}")
         print(f"  Falar (PTT): segure {' ou '.join(self.config.ptt_keys)}")
         print(
