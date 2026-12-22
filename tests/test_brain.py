@@ -7,7 +7,13 @@ import types as pytypes
 import unittest
 from types import SimpleNamespace
 
-from jarvis_coach.brain import GeminiBrain, is_repetitive, parse_proactive_json, split_ready_sentences
+from jarvis_coach.brain import (
+    GeminiBrain,
+    is_repetitive,
+    parse_proactive_json,
+    split_ready_sentences,
+    thinking_level_for,
+)
 from jarvis_coach.config import Config
 from jarvis_coach.lcu import DraftSlot, DraftSnapshot
 from jarvis_coach.live_api import parse_allgamedata
@@ -247,6 +253,26 @@ class TestBrain(unittest.TestCase):
         offline = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=SimpleNamespace(generate_content=_offline)))
         with self.assertRaisesRegex(RuntimeError, "internet"):
             offline.proactive_check(snap, trigger, "")
+
+    def test_each_model_gets_a_thinking_level_it_accepts(self) -> None:
+        self.assertEqual(thinking_level_for("gemini-helium", "MINIMAL"), "MINIMAL")
+        self.assertEqual(thinking_level_for("gemini-3.8-flash", "MINIMAL"), "LOW")
+        self.assertEqual(thinking_level_for("gemini-4-neon", "HIGH"), "HIGH")
+
+    def test_model_that_keeps_failing_rests_longer(self) -> None:
+        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace())
+        self.assertEqual([brain._rest_model("m", 45.0) for _ in range(6)], [45, 90, 180, 360, 720, 900])
+
+    def test_strategist_uses_its_own_prompt_and_high_thinking(self) -> None:
+        models = _FakeModels('{"leitura": "Jinx forte.", "plano": "Bot.", "calls": [{"quando": "BARAO_VIVO", "fala": "Chama a Jinx pro Barão."}]}')
+        brain = GeminiBrain(Config(gemini_api_key="AIzaFake"), client=SimpleNamespace(models=models))
+        plan = brain.strategic_plan("CONTEXTO")
+        self.assertEqual([c.when for c in plan.calls], ["BARAO_VIVO"])
+        sent = models.calls[0]["config"].kwargs
+        self.assertIn("ESTRATEGISTA", sent["system_instruction"])
+        self.assertEqual(sent["thinking_config"].thinking_level, "HIGH")
+        brain.remember_spoken("20:00", "Chama a Jinx pro Barão.")
+        self.assertEqual(brain.strategic_plan("CONTEXTO").calls, [])
 
     def test_503_automatic_failover_chain_and_cooldown(self) -> None:
         class _FailoverModels:

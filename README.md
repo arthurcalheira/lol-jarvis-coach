@@ -1,10 +1,10 @@
-# LoL Jarvis Coach v4.0
+# LoL Jarvis Coach v4.1
 
 Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvis do Homem de Ferro** com leitura tática de **Mid Lane Challenger** — projetado para rodar no **Windows 11 sem placa de vídeo dedicada (720p a 60 FPS)** usando pouca CPU e RAM e **custo R$ 0** no Free Tier do Google AI Studio.
 
 ---
 
-## O que o Jarvis v4.0 faz por você
+## O que o Jarvis v4.1 faz por você
 
 - **Voz natural de estúdio com jargões de LoL BR (`gemini-live-1` GA + `gemini-3.8-flash-lite-tts` — R$ 0):**
   - No modo Live (`~0,4s` TTFA), usa a voz **`Orus`** (ou qualquer uma das **107 vozes nativas `pt-BR`** via `--list-voices`) com **barge-in real (<10 ms)** e vocabulário customizado de LoL BR para entender e pronunciar termos como *wave, slow push, freeze, gank, ward, roam, spike, BORK, Cetro Vampírico* com naturalidade de Discord.
@@ -14,15 +14,19 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
 - **Inteligência Mid Lane Challenger + Riot Data Dragon ao vivo (PT-BR):**
   - Baixa e cacheia automaticamente `pt_BR/champion.json` e `pt_BR/item.json` do patch atual da Riot (cobre todos os 170+ campeões e clientes em português como *Bardo*, *Nunu e Willump*).
   - Calcula o **relógio exato de waves e Waves de Canhão (Season 2026)**, janela do **1º gank (02:20–02:55)**, alerta imediato quando o **Mid inimigo bate nível 6 antes de você**, **próximo item / ouro exato que falta** baseado nos componentes do seu inventário, contra-itemização (RM/Armadura/anti-cura) e **troca Mid → Side lane** quando cai a primeira torre do Bot.
+- **Calls prontas, sem IA no meio:** morte, luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
+- **Estrategista em segundo plano:** o Gemini Helium com raciocínio alto lê a partida inteira a cada ~90 s (quem carrega, quem é pego sozinho, se a vantagem cresce ou some) e deixa calls de macro preparadas, cada uma com sua condição. O programa solta a frase quando a condição acontece. Para um modelo mais forte e **pago**, use `STRATEGIST_MODEL=gemini-4-neon`.
+- **Filtro de fatos:** resposta de IA que contradiz o jogo ("recua" com você morto, "defende a base" com as torres de pé) é barrada antes de ser falada nos avisos automáticos.
 - **Memória da partida inteira:** quem te matou e quantas vezes, lutas ganhas e perdidas, objetivos, torres, itens fechados, onde o jungler foi visto e o que vocês conversaram. Se a conexão cair ou o Jarvis for reiniciado, os acontecimentos voltam sozinhos. Pode perguntar: *"quantas vezes o Yasuo me matou?"*
 - **Sabe em que fase o jogo está:** freeze, recall de canhão e nível 6 só existem na fase de rotas. Depois da 1ª torre do Mid (ou dos 14 min) as calls viram macro: agrupar, disputar ou ceder objetivo, side lane, death timers.
 - **Cala a boca na teamfight:** detecta luta pelos abates e pela sua vida caindo, segura os avisos e comenta depois. Só um gank chegando passa.
 - **Rastreador do minimapa a 2 fotos por segundo:** só diz que alguém está *vindo pro Mid* quando a distância realmente cai em vários quadros seguidos, só diz *Mid livre* quando seu oponente está morto, e fica quieto quando não tem certeza de quem é. Descobre sozinho o tamanho e o lado do minimapa.
-- **Visão 720p nítida com suporte automático a 2 monitores:** detecta e trava automaticamente a captura na **área útil exata da janela do LoL** (ou no **Monitor Principal `(0, 0)`** quando o jogo não está aberto) — nunca mistura o segundo monitor nem corta o minimapa errado, mesmo com escala 125%/150% do Windows 11. Compara 2 quadros (2,2s de intervalo) para enxergar a direção real dos minions (*puxar, slow push, crashar ou freezar*).
+- **Visão 720p nítida com suporte automático a 2 monitores:** detecta e trava automaticamente a captura na **área útil exata da janela do LoL** (ou no **Monitor Principal `(0, 0)`** quando o jogo não está aberto) — nunca mistura o segundo monitor nem corta o minimapa errado, mesmo com escala 125%/150% do Windows 11. Compara 2 quadros (1,2s de intervalo) para enxergar a direção real dos minions (*puxar, slow push, crashar ou freezar*).
 - **Personalizado para sua pool (Mono Irelia Mid + reservas Akali / Ahri):** configurado por padrão (`MAIN_CHAMPION=Irelia`, `BACKUP_CHAMPIONS=Akali,Ahri`). No Champ Select, se a Irelia for banida ou pega pelo inimigo, o Jarvis escolhe entre **Akali** e **Ahri** conforme a comp inimiga; dentro do jogo, calibra cada call para 4 stacks de passiva, corrida do nível 2, freeze pra pista longa de Q, 1º recall de **900g (Cetro Vampírico)** e spike de **BORK** na Irelia (ou playbooks próprios de Akali e Ahri).
 - **Coach de Champ Select automático (LCU somente leitura):** detecta o draft automaticamente, dá dica de pick/runa/feitiço e prepara um **dossiê pré-jogo** para a partida.
 - **Push-to-Talk (`MOUSE4` / `F6`) OU Mãos-Livres (`F7`):** pergunte qualquer coisa no meio da partida sem tirar a mão do teclado (VAD leve por RMS ~0,04% CPU com anti-eco).
 - **Relatório pós-jogo automático:** salva resumo em `logs/partidas/` com 1 hábito concreto para a próxima partida.
+- **Log completo de cada partida:** `logs/partidas/*_log.txt` mostra o que o Jarvis sabia, o que falou, quanto demorou e qual modelo respondeu (guarda as últimas 20). Falou besteira? É esse arquivo que explica por quê.
 
 ---
 
@@ -33,9 +37,9 @@ Toda a IA roda nos servidores do Google. Números do `--benchmark` em um servido
 | Componente local | Custo medido | Frequência |
 |---|---|---|
 | Rastreador do minimapa | **~0,5 a 2 ms / foto** (até ~4 ms com 5 inimigos colados) | 2 por segundo na fase de rotas, 1 depois |
-| Compressão da tela 720p (2 quadros + minimapa) | **~14 ms** | 1× a cada 35 s ou mais |
+| Compressão da tela 720p (2 quadros + minimapa) | **~14 ms** | 1× a cada 60 s ou mais |
 | VAD Mãos-Livres | **~0,05 ms / bloco** | 15,6 blocos/s (se ligado) |
-| Parser Live API + tática | **~0,1 ms** | 1× a cada 1,5 s |
+| Parser Live API + tática | **~0,1 ms** | 1× por segundo |
 | RAM do Jarvis com voz carregada | **~95 MB** | constante |
 
 O custo de *tirar* a foto depende do seu Windows e aparece no `testar_jarvis.bat`. Se o jogo ainda travar, use `ENABLE_VISION=false` no `.env`: some toda a captura de tela e o resto continua funcionando.

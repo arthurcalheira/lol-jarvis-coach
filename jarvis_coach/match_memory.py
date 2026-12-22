@@ -188,6 +188,10 @@ class MatchMemory:
     # ------------------------------------------------------------------
     # Saída para os prompts
     # ------------------------------------------------------------------
+    def kills(self) -> list[KillFact]:
+        with self._lock:
+            return list(self._kills)
+
     def last_fight(self, now_s: float, max_age_s: float = 25.0) -> list[KillFact]:
         """Última luta com 3+ abates terminada há no máximo `max_age_s` (ou lista vazia)."""
         with self._lock:

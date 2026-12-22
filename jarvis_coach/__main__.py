@@ -1,4 +1,4 @@
-"""Interface de linha de comando do LoL Jarvis Coach v4.0."""
+"""Interface de linha de comando do LoL Jarvis Coach v4.1."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def _test_capture(config: Config) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jarvis_coach",
-        description="LoL Jarvis Coach v4.0 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
+        description="LoL Jarvis Coach v4.1 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
     )
     parser.add_argument("--version", action="version", version=f"lol-jarvis-coach {__version__}")
     parser.add_argument("--env", default=None, help="Caminho alternativo para o arquivo .env")

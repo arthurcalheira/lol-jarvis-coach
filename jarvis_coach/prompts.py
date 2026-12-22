@@ -7,10 +7,18 @@ e o Jarvis passa a dar calls diferentes conforme o modo de voz.
 from __future__ import annotations
 
 from .ddragon import DataDragonClient
+from .facts import situation
 from .live_api import GameSnapshot
 from .mid_knowledge import analyze_matchup_and_threats
 
 GAME_PLAN_RULES = """\
+FATOS ANTES DE TUDO:
+- O bloco SITUAÇÃO AGORA diz quem está vivo ou morto (o jogador, aliados e inimigos) e quais torres estão de pé. Ele é \
+exato e o mais recente vale; ignore estados anteriores da conversa. Releia-o antes de falar: não troque quem morreu.
+- Se o jogador está morto, só diga o que comprar e o que fazer quando ele nascer.
+- Não mande defender base, inibidor ou torre que o bloco mostra de pé e sem ameaça.
+- Toda call cita algo concreto desta partida. Conselho que serviria para qualquer jogo não deve ser dito.
+
 MEMÓRIA DA PARTIDA:
 - O bloco MEMÓRIA DESTA PARTIDA é o registro real do que já aconteceu (mortes, lutas, objetivos, itens e a conversa). \
 Use-o para ligar os pontos ("é a terceira vez que ele te pega sem visão"), manter o plano combinado e não repetir call.
@@ -44,15 +52,18 @@ def build_match_context(
     objectives_text: str = "",
     map_memory: str = "",
     match_memory: str = "",
+    analysis: str = "",
     ddragon: DataDragonClient | None = None,
 ) -> str:
     """Pacote completo de estado da partida que vai para qualquer um dos cérebros."""
-    parts = [f"ESTADO ATUAL DA PARTIDA:\n{snap.to_compact_context(objectives_text)}"]
+    parts = [situation(snap), f"ESTADO ATUAL DA PARTIDA:\n{snap.to_compact_context(objectives_text)}"]
     if map_memory:
         parts.append(map_memory)
     intel = analyze_matchup_and_threats(snap, ddragon=ddragon)
     if intel:
         parts.append(f"INTELIGÊNCIA TÁTICA MID:\n{intel}")
+    if analysis:
+        parts.append(analysis)
     if match_memory:
         parts.append(match_memory)
     return "\n\n".join(parts)

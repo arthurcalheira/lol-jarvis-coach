@@ -1,0 +1,218 @@
+"""Estrategista: modelo forte pensando no macro em segundo plano.
+
+Ele leva de vários segundos a dezenas de segundos para responder, e nesse tempo o jogo muda. Por isso
+não fala direto: devolve calls já escritas, cada uma com a CONDIÇÃO em que passa a valer. Quem confere
+a condição e solta a frase na hora certa é o programa, a cada leitura do jogo.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from dataclasses import dataclass, field
+
+from .calls import BOT_SIDE, TOP_SIDE, Sightings
+from .facts import contradiction, is_generic, read_towers
+from .live_api import GameSnapshot
+
+CONDITIONS: dict[str, str] = {
+    "AGORA": "já vale neste momento, e continua valendo enquanto ninguém morrer e nenhuma torre cair",
+    "OPONENTE_MORTO": "o oponente de rota do jogador está morto por 8s ou mais",
+    "JUNGLER_INIMIGO_MORTO": "o jungler inimigo está morto por 12s ou mais",
+    "VANTAGEM_NUMERICA": "seu time tem 2 ou mais vivos a mais que o inimigo",
+    "DESVANTAGEM_NUMERICA": "seu time tem 2 ou mais vivos a menos que o inimigo",
+    "JOGADOR_NASCEU": "o jogador acabou de renascer",
+    "JOGADOR_MORTO": "o jogador está morto, com 10s ou mais para voltar",
+    "DRAGAO_PERTO": "o próximo Dragão nasce em 40 a 80 segundos",
+    "BARAO_PERTO": "o próximo Barão nasce em 40 a 80 segundos",
+    "BARAO_VIVO": "o Barão está vivo",
+    "INIMIGOS_EM_CIMA": "3 ou mais inimigos visíveis agora na metade de cima do mapa",
+    "INIMIGOS_EMBAIXO": "3 ou mais inimigos visíveis agora na metade de baixo do mapa",
+}
+MAX_CALLS = 4
+MAX_WORDS = 34
+NOW_MAX_AGE_S = 40.0
+PLAN_MAX_AGE_S = 240.0
+JUST_RESPAWNED_S = 12.0
+
+STRATEGIST_SYSTEM = """\
+Você é o ESTRATEGISTA do Jarvis: um analista de macro de League of Legends no nível de um técnico de time \
+profissional, na Season 2026. O jogador é {role}, elo {rank}, mono {main_champion}.
+
+Você não reage a lances: outro sistema já avisa de gank, vida baixa, ouro parado e objetivo nascendo. Seu trabalho é \
+o que exige pensar: qual é a condição de vitória de cada time, quem do time do jogador vale a pena acompanhar, quem \
+está sendo pego sozinho, o que o inimigo vai querer fazer e como o jogador, sozinho no Mid, muda isso.
+
+Você vai demorar para responder e o jogo não para. Então prepare calls para o que está PRESTES a acontecer, cada uma \
+com a condição em que ela deve ser solta. O sistema confere a condição e fala a frase no momento certo.
+
+{game_plan_rules}
+CONDIÇÕES ACEITAS em "quando":
+{conditions}
+
+REGRAS DAS CALLS:
+- Cada fala: 1 ou 2 frases, no máximo 28 palavras, em PT-BR falado de jogador, dizendo o que fazer E o porquê concreto \
+desta partida (cite campeão, rota, torre ou objetivo). Exemplo do nível esperado: "O Darius deles está sozinho no top e \
+já te matou duas vezes: não troca com ele, chama o Viego e leva a torre do bot."
+- Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
+- Não escreva segundos nem quantidades de ouro na fala: elas envelhecem até a hora de falar.
+- A fala precisa ser verdadeira quando a condição acontecer. Não descreva como atual algo que pode ter mudado.
+- Uma call ótima vale mais que quatro medianas. Se não houver nada bom, devolva a lista vazia.
+"""
+
+STRATEGIST_FORMAT = """\
+Responda ESTRITAMENTE em JSON válido:
+{
+  "leitura": "2 a 3 frases: como cada time está jogando, quem decide a partida e a condição de vitória do seu time",
+  "plano": "1 a 2 frases: o que o jogador deve buscar nos próximos 3 minutos",
+  "calls": [{"quando": "UMA_DAS_CONDICOES", "fala": "frase pronta para ser falada"}]
+}"""
+
+
+@dataclass
+class PlannedCall:
+    when: str
+    text: str
+    used: bool = False
+
+
+@dataclass
+class StrategicPlan:
+    reading: str
+    plan: str
+    calls: list[PlannedCall] = field(default_factory=list)
+
+
+def conditions_text() -> str:
+    return "\n".join(f"- {name}: {meaning}" for name, meaning in CONDITIONS.items())
+
+
+def parse_plan(raw: str) -> StrategicPlan | None:
+    """Lê o JSON e joga fora as calls fora da regra, em vez de confiar que o modelo obedeceu."""
+    text = raw or ""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    calls: list[PlannedCall] = []
+    raw_calls = data.get("calls")
+    for item in raw_calls if isinstance(raw_calls, list) else []:
+        if not isinstance(item, dict):
+            continue
+        when = str(item.get("quando", "")).strip().upper()
+        line = " ".join(str(item.get("fala", "") or "").split())
+        stale_numbers = re.search(r"\d+\s*(s\b|seg|de ouro|g\b)", line, flags=re.IGNORECASE)
+        if when not in CONDITIONS or not line or stale_numbers or is_generic(line) or len(line.split()) > MAX_WORDS:
+            continue
+        calls.append(PlannedCall(when, line))
+    return StrategicPlan(
+        " ".join(str(data.get("leitura", "") or "").split()), " ".join(str(data.get("plano", "") or "").split()), calls[:MAX_CALLS]
+    )
+
+
+def _fingerprint(snap: GameSnapshot) -> tuple[object, ...]:
+    dead = frozenset((p.team, p.champion) for p in (*snap.allies, *snap.enemies) if p.is_dead)
+    towers = read_towers(snap)
+    return dead, tuple(towers.ally.values()), tuple(towers.enemy.values()), snap.phase
+
+
+class Strategist:
+    """Guarda o último plano e diz qual call vale neste instante. Usado por mais de uma thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._plan: StrategicPlan | None = None
+            self._made_at_s = -9999.0
+            self._basis: tuple[object, ...] = ()
+            self._next_at_s = 100.0
+            self._respawned_at_s = -9999.0
+            self._was_dead = False
+            self._thinking = False
+            self._epoch = getattr(self, "_epoch", 0) + 1
+
+    # --- Quando pensar ---------------------------------------------------------------
+    def observe(self, snap: GameSnapshot) -> None:
+        with self._lock:
+            if self._was_dead and not snap.me.is_dead:
+                self._respawned_at_s = snap.game_time_s
+            self._was_dead = snap.me.is_dead
+
+    def begin(self, snap: GameSnapshot) -> int:
+        """Reserva a vez de pensar. Devolve o número da partida, ou 0 se ainda não é hora."""
+        with self._lock:
+            if self._thinking or snap.game_time_s < self._next_at_s or not snap.is_summoners_rift:
+                return 0
+            self._thinking = True
+            return self._epoch
+
+    def finish(self, epoch: int, basis: GameSnapshot, plan: StrategicPlan | None, now_s: float, interval_s: float) -> bool:
+        """Guarda o plano. Falha (None) espera o dobro, para não gastar cota batendo em porta fechada."""
+        with self._lock:
+            if epoch != self._epoch:
+                return False  # a partida já é outra
+            self._thinking = False
+            self._next_at_s = now_s + (interval_s if plan is not None else 2 * interval_s)
+            if plan is None:
+                return False
+            self._plan, self._made_at_s, self._basis = plan, basis.game_time_s, _fingerprint(basis)
+            return True
+
+    # --- O que o plano diz -----------------------------------------------------------
+    def context(self, now_s: float) -> str:
+        """Leitura do estrategista para o Jarvis usar nas respostas ao jogador."""
+        with self._lock:
+            plan, age = self._plan, now_s - self._made_at_s
+        if plan is None or age > PLAN_MAX_AGE_S or not (plan.reading or plan.plan):
+            return ""
+        return f"ANÁLISE DO ESTRATEGISTA (feita há {int(max(0.0, age))}s): {plan.reading} PLANO: {plan.plan}"
+
+    def ready_call(self, snap: GameSnapshot, windows: dict[str, float], seen: Sightings) -> PlannedCall | None:
+        """Call cuja condição acabou de se cumprir e que ainda não contradiz o jogo."""
+        now_s = snap.game_time_s
+        with self._lock:
+            if self._plan is None or now_s - self._made_at_s > PLAN_MAX_AGE_S:
+                return None
+            for call in self._plan.calls:
+                if call.used or not self._holds(call.when, snap, windows, seen):
+                    continue
+                if contradiction(call.text, snap):
+                    call.used = True
+                    continue
+                return call
+        return None
+
+    def _holds(self, when: str, snap: GameSnapshot, windows: dict[str, float], seen: Sightings) -> bool:
+        me_dead = snap.me.is_dead
+        if when == "JOGADOR_MORTO":
+            return me_dead and snap.me.respawn_timer >= 10.0
+        if when == "AGORA":
+            return snap.game_time_s - self._made_at_s <= NOW_MAX_AGE_S and _fingerprint(snap) == self._basis
+        if me_dead:
+            return False
+        diff = snap.allies_alive - snap.enemies_alive
+        opp, jungler = snap.lane_opponent, snap.enemy_jungler
+        visible = [zone for zone, age in seen.values() if age <= 3.0]
+        dragon, baron = windows.get("Dragão", windows.get("Dragão Ancião")), windows.get("Barão Nashor")
+        checks = {
+            "OPONENTE_MORTO": opp is not None and opp.is_dead and opp.respawn_timer >= 8.0,
+            "JUNGLER_INIMIGO_MORTO": jungler is not None and jungler.is_dead and jungler.respawn_timer >= 12.0,
+            "VANTAGEM_NUMERICA": diff >= 2,
+            "DESVANTAGEM_NUMERICA": diff <= -2,
+            "JOGADOR_NASCEU": snap.game_time_s - self._respawned_at_s <= JUST_RESPAWNED_S,
+            "DRAGAO_PERTO": dragon is not None and 40.0 <= dragon <= 80.0,
+            "BARAO_PERTO": baron is not None and 40.0 <= baron <= 80.0,
+            "BARAO_VIVO": baron is not None and baron <= 0.0,
+            "INIMIGOS_EM_CIMA": sum(z in TOP_SIDE for z in visible) >= 3,
+            "INIMIGOS_EMBAIXO": sum(z in BOT_SIDE for z in visible) >= 3,
+        }
+        return checks.get(when, False)

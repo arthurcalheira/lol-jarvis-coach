@@ -19,6 +19,7 @@ from jarvis_coach.live_api import parse_allgamedata
 from jarvis_coach.minimap_calibration import MinimapBox
 from jarvis_coach.minimap_tracker import MinimapAlert
 from jarvis_coach.simulator import _build_payload
+from jarvis_coach.strategist import parse_plan
 from jarvis_coach.triggers import CoachTrigger
 from jarvis_coach.voice import JarvisSpeaker, LivePCMPlayer
 
@@ -98,6 +99,7 @@ class TestCoachFlow(unittest.TestCase):
             enable_vision=False,
             enable_beep=False,
             save_postgame_report=False,
+            enable_strategist=True,
             base_dir=Path(tmp.name),
         )
         with mock.patch("jarvis_coach.coach.JarvisSpeaker", lambda _cfg: _FakeSpeaker()):
@@ -108,6 +110,7 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._log = lambda tag, msg: self.logs.append((tag, msg))  # type: ignore[method-assign]
         self.brain_calls: list[dict] = []
         self.coach.brain.proactive_check = self._proactive  # type: ignore[method-assign]
+        self.coach.brain.strategic_plan = lambda _ctx, _cap=None: None  # type: ignore[method-assign]
 
     def _proactive(self, **kwargs) -> CoachDecision:
         self.brain_calls.append(kwargs)
@@ -205,8 +208,9 @@ class TestCoachFlow(unittest.TestCase):
         payload = _build_payload(211.0, 3, 300, 0, 700, 20, (0, 1, 0), my_dead=True, respawn=10.0, events=[kill])
         self.coach._handle_active_snapshot(parse_allgamedata(payload))
         self._wait_idle()
-        self.assertEqual([c["trigger"].kind for c in self.brain_calls], ["DEATH_REVIEW"])
+        self.assertEqual(self.brain_calls, [])  # frase pronta, sem esperar IA
         self.assertEqual(len(self.speaker.said), 1)
+        self.assertIn("Você volta em 10 segundos", self.speaker.said[0])
 
     def test_player_request_that_fails_is_spoken_as_failure(self) -> None:
         snap = self._start()
@@ -262,6 +266,69 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._warn_if_blind(time.monotonic())
         self.assertEqual(len(self.speaker.said), 1)
         self.assertIn("ver sua tela", self.speaker.said[0])
+
+    def test_death_cuts_the_sentence_meant_for_the_living(self) -> None:
+        self._start()
+        cuts: list[int] = []
+        self.speaker.interrupt = lambda: cuts.append(1)  # type: ignore[method-assign]
+        self.speaker.is_speaking = True
+        self.coach._handle_active_snapshot(self._snap(601.0))
+        self.assertEqual(cuts, [])
+        self.coach._handle_active_snapshot(self._snap(602.0, dead=True))
+        self.assertEqual(cuts, [1])
+
+    def test_gank_alert_is_not_given_to_a_dead_player(self) -> None:
+        self._start()
+        self.coach.api.fetch_snapshot = lambda **_k: self._snap(600.5, dead=True)  # type: ignore[method-assign]
+        self.coach._dispatch_minimap_alert(MinimapAlert("Lee Sin", "JUNGLE", "RIO_SUPERIOR", "alta", "Lee Sin vindo. Recua.", 600.0))
+        self.assertEqual(self.speaker.said, [])
+
+    def test_ai_call_that_contradicts_the_game_is_dropped(self) -> None:
+        snap = self._start()
+        self.coach.brain.proactive_check = lambda **_k: CoachDecision(speak=True, text="Espera o Yasuo renascer.")  # type: ignore[method-assign]
+        self._trigger(snap, kind="WAVE_CHECK")
+        self.assertEqual(self.speaker.said, [])
+
+    def test_strategist_runs_in_background_without_blocking_speech(self) -> None:
+        self._start(1500.0)
+        gate, asked = threading.Event(), []
+
+        def _slow_plan(context, capture=None):
+            asked.append(context)
+            gate.wait(3)
+            return parse_plan(
+                '{"leitura": "Viego carrega.", "plano": "Jogar em volta dele.", "calls": '
+                '[{"quando": "BARAO_VIVO", "fala": "O Lee Sin está atrasado: chama o Viego e força o Barão."}]}'
+            )
+
+        self.coach.brain.strategic_plan = _slow_plan  # type: ignore[method-assign]
+        self.coach.triggers.strategist.reset()
+        self.coach._handle_active_snapshot(self._snap(1502.0))
+        self.assertFalse(self.coach._busy_lock.locked())  # pensando, mas livre para falar
+        gate.set()
+        strategist = self.coach.triggers.strategist
+        deadline = time.monotonic() + 2.0
+        while not strategist.context(1503.0) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertIn("LEITURA DOS TIMES", asked[0])
+        self.assertIn("SITUAÇÃO AGORA", asked[0])
+        self.coach.triggers._last_spoken_game_s = -999.0
+        self.coach._handle_active_snapshot(self._snap(1504.0))
+        self._wait_idle()
+        self.assertEqual(self.speaker.said, ["O Lee Sin está atrasado: chama o Viego e força o Barão."])
+        self.assertIn("Viego carrega", self.coach._tool_get_match_state({}))
+
+    def test_match_log_file_tells_what_happened(self) -> None:
+        del self.coach._log  # usa o registro de verdade
+        with mock.patch("builtins.print"):
+            self._start(200.0)
+            event = {"EventID": 3, "EventName": "TurretKilled", "EventTime": 205.0, "TurretKilled": "Turret_T2_C_05_A", "KillerName": ""}
+            self.coach._handle_active_snapshot(self._snap(206.0, events=[event]))
+            self.coach._record_jarvis_line("Espera o Yasuo renascer.")
+        self.coach.match_log.close()
+        text = next(self.coach.config.logs_dir.glob("*_log.txt")).read_text(encoding="utf-8")
+        for piece in ("[ESTADO]", "Turret_T2_C_05_A", "[JARVIS]", "[ERRO DE FATO]", "Yasuo está vivo"):
+            self.assertIn(piece, text)
 
     # --- Ciclo da partida ----------------------------------------------------------
     def test_api_hiccup_does_not_erase_match(self) -> None:
@@ -333,6 +400,19 @@ class TestCoachFlow(unittest.TestCase):
         self.assertEqual(live.fresh, 1)
         self.assertNotIn("MORREU", self.coach.match_memory.render())
 
+    def test_live_learns_who_died_right_away(self) -> None:
+        live = _FakeLive()
+        self.coach.live_session = live  # type: ignore[assignment]
+        self._start(600.0)
+        self.coach.triggers.evaluate = lambda _s, can_speak=True: None  # type: ignore[method-assign]
+        self.coach._handle_active_snapshot(self._snap(601.0))
+        live.synced.clear()
+        self.coach._handle_active_snapshot(self._snap(602.0))
+        self.assertEqual(live.synced, [])
+        self.coach._handle_active_snapshot(self._snap(603.0, dead=True))
+        self.assertEqual(len(live.synced), 1)
+        self.assertIn("ESTÁ MORTO", live.synced[0])
+
     def test_ptt_resends_whole_question_if_connection_changed(self) -> None:
         live = _FakeLive()
         self.coach.live_session = live  # type: ignore[assignment]
@@ -356,8 +436,7 @@ class TestCoachFlow(unittest.TestCase):
         snap = self._start()
         live.prompts.clear()
         self.coach.brain.proactive_check = lambda **_k: CoachDecision(speak=False, text="")  # type: ignore[method-assign]
-        for kind in ("WAVE_CHECK", "MACRO_CHECK"):
-            self._trigger(snap, kind=kind)
+        self._trigger(snap, kind="WAVE_CHECK")
         self.assertEqual(live.prompts, [])
         self._trigger(snap, kind="OBJECTIVE_SOON")
         self.assertEqual(len(live.prompts), 1)

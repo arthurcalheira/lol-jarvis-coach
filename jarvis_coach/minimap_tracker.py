@@ -511,7 +511,7 @@ class MinimapTracker:
     ) -> list[MinimapAlert]:
         """Atualiza os caminhos e devolve no máximo um alerta.
 
-        `now_s` é o relógio do jogo NESTE quadro. O snapshot só muda a cada ~1,5s, então usar o
+        `now_s` é o relógio do jogo NESTE quadro. O snapshot só muda a cada ~1s, então usar o
         tempo dele faria vários quadros parecerem simultâneos e estragaria a medida de velocidade.
         `can_alert(prioridade)` diz se dá para falar agora; se não der, nenhum intervalo é gasto.
         """
@@ -634,6 +634,10 @@ class MinimapTracker:
         return MinimapAlert(
             champion=det.champion, role="JUNGLE", zone=det.zone, priority="normal", message=message, game_time_s=now_s
         )
+
+    def sightings(self, now_s: float) -> dict[str, tuple[str, float]]:
+        """champion -> (zona, há quantos segundos foi visto)."""
+        return {champ: (zone, max(0.0, now_s - t)) for champ, (zone, t) in list(self._last_seen.items())}
 
     def format_map_memory(self, now_s: float, max_age_s: float = 90.0) -> str:
         """Últimas aparições no minimapa (com direção, quando há) para enriquecer os prompts da IA."""

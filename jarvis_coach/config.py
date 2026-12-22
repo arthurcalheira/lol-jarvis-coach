@@ -99,6 +99,12 @@ class Config:
     thinking_voice: str = "MINIMAL"
     thinking_postgame: str = "MEDIUM"
 
+    # Estrategista: modelo forte pensando no macro em segundo plano (não atrasa nenhuma fala)
+    enable_strategist: bool = True
+    strategist_model: str = "gemini-helium"
+    thinking_strategist: str = "HIGH"
+    strategist_interval_s: int = 90
+
     # Perfil do jogador (Mono Irelia Mid + reservas Akali / Ahri)
     role: str = "MID"
     player_rank: str = "Prata/Ouro"
@@ -140,18 +146,18 @@ class Config:
     minimap_debug: bool = False  # salva recortes do minimapa em logs/minimapa para calibrar
     capture_backend: str = "auto"  # "auto", "mss" (janela/sem borda) ou "dxgi" (tela cheia)
     lane_max_width: int = 1280
-    wave_frame_gap_s: float = 2.2
+    wave_frame_gap_s: float = 1.2
     require_lol_focus: bool = True
 
     # Ritmo do modo proativo (anti-spam)
-    lane_check_interval_s: int = 35
-    macro_check_interval_s: int = 55
+    lane_check_interval_s: int = 60
     min_proactive_gap_s: int = 25
     high_gold_threshold: int = 1300
-    poll_interval_s: float = 1.5
+    poll_interval_s: float = 1.0
 
     # Persistência e API local
     save_postgame_report: bool = True
+    match_log: bool = True  # logs/partidas/*_log.txt com tudo que ele viu, falou e quanto demorou
     live_api_url: str = "https://127.0.0.1:2999/liveclientdata/allgamedata"
     base_dir: Path = Path(".")
 
@@ -209,6 +215,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         if m.strip()
     ) or ("gemini-3.8-flash", "gemini-3.5-flash-lite")
 
+    # Os limites de wave, lane e poll também corrigem quem ainda tem os valores antigos no .env.
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
         coach_mode=coach_mode,
@@ -222,6 +229,10 @@ def load_config(env_path: str | Path | None = None) -> Config:
         thinking_proactive=_env_thinking("GEMINI_THINKING_PROACTIVE", "MINIMAL"),
         thinking_voice=_env_thinking("GEMINI_THINKING_VOICE", "MINIMAL"),
         thinking_postgame=_env_thinking("GEMINI_THINKING_POSTGAME", "MEDIUM"),
+        enable_strategist=_env_bool("ENABLE_STRATEGIST", True),
+        strategist_model=os.environ.get("STRATEGIST_MODEL", "gemini-helium").strip() or "gemini-helium",
+        thinking_strategist=_env_thinking("GEMINI_THINKING_STRATEGIST", "HIGH"),
+        strategist_interval_s=_env_int("STRATEGIST_INTERVAL_S", 90, minimum=45),
         role=role,
         player_rank=os.environ.get("PLAYER_RANK", "Prata/Ouro").strip() or "Prata/Ouro",
         main_champion=os.environ.get("MAIN_CHAMPION", "Irelia").strip() or "Irelia",
@@ -258,14 +269,14 @@ def load_config(env_path: str | Path | None = None) -> Config:
         minimap_debug=_env_bool("MINIMAP_DEBUG", False),
         capture_backend=capture_backend,
         lane_max_width=_env_int("LANE_MAX_WIDTH", 1280, minimum=640),
-        wave_frame_gap_s=_env_float("WAVE_FRAME_GAP_S", 2.2, minimum=0.8, maximum=5.0),
+        wave_frame_gap_s=_env_float("WAVE_FRAME_GAP_S", 1.2, minimum=0.8, maximum=1.2),
         require_lol_focus=_env_bool("REQUIRE_LOL_FOCUS", True),
-        lane_check_interval_s=_env_int("LANE_CHECK_INTERVAL_S", 35, minimum=15),
-        macro_check_interval_s=_env_int("MACRO_CHECK_INTERVAL_S", 55, minimum=20),
+        lane_check_interval_s=_env_int("LANE_CHECK_INTERVAL_S", 60, minimum=60),
         min_proactive_gap_s=_env_int("MIN_PROACTIVE_GAP_S", 25, minimum=10),
         high_gold_threshold=_env_int("HIGH_GOLD_THRESHOLD", 1300, minimum=500),
-        poll_interval_s=_env_float("POLL_INTERVAL_S", 1.5, minimum=0.5, maximum=5.0),
+        poll_interval_s=_env_float("POLL_INTERVAL_S", 1.0, minimum=0.5, maximum=1.0),
         save_postgame_report=_env_bool("SAVE_POSTGAME_REPORT", True),
+        match_log=_env_bool("MATCH_LOG", True),
         live_api_url=os.environ.get(
             "LIVE_API_URL", "https://127.0.0.1:2999/liveclientdata/allgamedata"
         ).strip(),

@@ -15,7 +15,6 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         return Config(
             gemini_api_key="test-key",
             lane_check_interval_s=35,
-            macro_check_interval_s=55,
             min_proactive_gap_s=25,
             high_gold_threshold=1300,
         )
@@ -83,7 +82,7 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         tg = engine.evaluate(sg)
         assert tg is not None
         self.assertEqual(tg.kind, "FIRST_GANK_WINDOW")
-        self.assertIn("Lee Sin", tg.reason)
+        self.assertIn("Lee Sin", tg.line)
         engine.mark_spoken(150.0)
 
         # 3. OBJECTIVE_SOON aos 04:05 (55s pro Dragão)
@@ -92,7 +91,8 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         t2 = engine.evaluate(s2)
         assert t2 is not None
         self.assertEqual(t2.kind, "OBJECTIVE_SOON")
-        self.assertTrue(t2.needs_vision)
+        self.assertIn("rio de baixo", t2.line)
+        self.assertFalse(t2.needs_vision)  # frase pronta: não espera foto nem IA
         engine.mark_spoken(245.0)
 
         # 4. Anti-spam bloqueia gatilho normal 5s depois
@@ -117,7 +117,8 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         engine.mark_spoken(400.0)
 
         # 7. Morte com respawn >= 8s dispara DEATH_REVIEW
-        s5 = parse_allgamedata(_build_payload(430.0, 7, 900, 0, 950, 60, (1, 1, 0), my_dead=True, respawn=16.0))
+        s5 = parse_allgamedata(_build_payload(430.0, 7, 900, 0, 950, 60, (1, 1, 0), my_dead=True, respawn=16.0,
+            events=[{"EventID": 3, "EventName": "ChampionKill", "EventTime": 429.0, "KillerName": "InimigoMid", "VictimName": "Arthur", "Assisters": []}]))
         assert s5 is not None
         t5 = engine.evaluate(s5)
         assert t5 is not None
@@ -132,7 +133,7 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         t6 = engine.evaluate(snap)
         assert t6 is not None
         self.assertEqual(t6.kind, "ENEMY_LEVEL6_DANGER")
-        self.assertIn("Yasuo", t6.reason)
+        self.assertIn("Yasuo", t6.line)
         engine.mark_spoken(320.0)
 
         # Queda da 1ª torre do Bot dispara BOT_TURRET_SIDE_SWAP
@@ -144,7 +145,7 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         ts = engine.evaluate(snap_swap)
         assert ts is not None
         self.assertEqual(ts.kind, "BOT_TURRET_SIDE_SWAP")
-        self.assertIn("Teleporte", ts.reason)
+        self.assertIn("Teleporte", ts.line)
 
     def test_fountain_purchase_guard_pauses_wave_check(self) -> None:
         engine = TriggerEngine(self._cfg())
@@ -185,7 +186,7 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         t1 = engine.evaluate(s1)
         assert t1 is not None
         self.assertEqual(t1.kind, "ENEMY_ITEM_SPIKE")
-        self.assertIn("Yasuo", t1.reason)
+        self.assertIn("Yasuo", t1.line)
 
     def test_engine_resets_when_new_match_starts(self) -> None:
         engine = TriggerEngine(self._cfg())

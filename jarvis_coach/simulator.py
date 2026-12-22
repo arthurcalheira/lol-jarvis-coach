@@ -257,9 +257,9 @@ def run_local_benchmark() -> dict[str, float]:
 
     cpu_pct_est = (
         max(minimap_ms * 2.0, crowded_ms)  # 2 fotos/s nas rotas; 1 foto/s depois, contando teamfight eterna
-        + (encode_ms / 35.0)  # 1 check-in 720p a cada 35s
+        + (encode_ms / 60.0)  # 1 check-in 720p por minuto
         + (vad_ms * 15.6)  # 15.6 blocos/s de 64 ms (quando Mãos-Livres ligado)
-        + ((parse_ms + mid_iq_ms) / 1.5)  # 1 poll API a cada 1.5s
+        + (parse_ms + mid_iq_ms)  # 1 poll da API por segundo
     ) / 10.0  # ms/s -> % de 1 núcleo de CPU
 
     results = {
@@ -354,6 +354,15 @@ def run_simulation(config: Config, speak: bool = True) -> None:
             trigger = engine.evaluate(snap)
             print(f"Cenário: {title} -> Gatilho: {trigger.kind if trigger else 'nenhum'}")
             if trigger is None:
+                continue
+            if trigger.line:
+                print(f"  Jarvis (0 ms | sem IA): {trigger.line}\n")
+                engine.mark_spoken(snap.game_time_s)
+                memory.note_jarvis(snap.clock, trigger.line)
+                brain.remember_spoken(snap.clock, trigger.line)
+                if speaker is not None:
+                    speaker.speak(trigger.line)
+                    speaker.wait_idle(timeout_s=15.0)
                 continue
             obj_text = engine.objectives.summary_text(snap.game_time_s)
             t0 = time.monotonic()
