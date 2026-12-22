@@ -12,8 +12,8 @@ import re
 import threading
 from dataclasses import dataclass, field
 
-from .calls import BOT_SIDE, TOP_SIDE, Sightings
-from .facts import contradiction, is_generic, read_towers
+from .calls import BOT_SIDE, TOP_SIDE
+from .facts import Sightings, contradiction, crowded, is_generic, read_base, read_towers, siege
 from .live_api import GameSnapshot
 
 CONDITIONS: dict[str, str] = {
@@ -22,18 +22,20 @@ CONDITIONS: dict[str, str] = {
     "JUNGLER_INIMIGO_MORTO": "o jungler inimigo está morto por 12s ou mais",
     "VANTAGEM_NUMERICA": "seu time tem 2 ou mais vivos a mais que o inimigo",
     "DESVANTAGEM_NUMERICA": "seu time tem 2 ou mais vivos a menos que o inimigo",
-    "JOGADOR_NASCEU": "o jogador acabou de renascer",
-    "JOGADOR_MORTO": "o jogador está morto, com 10s ou mais para voltar",
+    "JOGADOR_MORTO": "só use se o jogador ESTÁ morto agora: dita ainda na tela cinza",
+    "JOGADOR_NASCEU": "só use se o jogador ESTÁ morto agora: dita quando ele renascer",
     "DRAGAO_PERTO": "o próximo Dragão nasce em 40 a 80 segundos",
     "BARAO_PERTO": "o próximo Barão nasce em 40 a 80 segundos",
     "BARAO_VIVO": "o Barão está vivo",
     "INIMIGOS_EM_CIMA": "3 ou mais inimigos visíveis agora na metade de cima do mapa",
     "INIMIGOS_EMBAIXO": "3 ou mais inimigos visíveis agora na metade de baixo do mapa",
 }
-MAX_CALLS = 4
-MAX_WORDS = 34
-NOW_MAX_AGE_S = 40.0
-PLAN_MAX_AGE_S = 240.0
+MAX_CALLS = 3
+MAX_WORDS = 24
+NOW_MAX_AGE_S = 25.0
+PLAN_MAX_AGE_S = 120.0
+MIN_RETHINK_S = 45.0  # intervalo mínimo entre análises puxadas por um acontecimento
+MIN_RESPAWN_TO_THINK_S = 18.0  # morte mais curta que isso acaba antes da análise chegar
 JUST_RESPAWNED_S = 12.0
 
 STRATEGIST_SYSTEM = """\
@@ -53,10 +55,15 @@ CONDIÇÕES ACEITAS em "quando":
 {conditions}
 
 REGRAS DAS CALLS:
-- Cada fala: 1 ou 2 frases, no máximo 28 palavras, em PT-BR falado de jogador, dizendo o que fazer E o porquê concreto \
-desta partida (cite campeão, rota, torre ou objetivo). Exemplo do nível esperado: "O Darius deles está sozinho no top e \
-já te matou duas vezes: não troca com ele, chama o Viego e leva a torre do bot."
+- Cada fala: 1 ou 2 frases, no máximo 18 palavras, em PT-BR falado de jogador, dizendo o que fazer E o porquê concreto \
+desta partida (cite campeão, rota, torre ou objetivo). Exemplo do nível esperado: "O Darius deles está sozinho no top: \
+chama o Viego e leva a torre do bot."
 - Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
+- Se o jogador está morto: diga em JOGADOR_MORTO o que causou ESTA morte (veja quem matou, com quem, onde e com que \
+vida ele estava) e o que fazer diferente por causa dela, ou o que comprar contra quem o matou. Nada que serviria para outra morte.
+- Olhe o minimapa e a tela antes de mandar o jogador a algum lugar: não mande para onde há inimigos, nem sozinho para onde \
+não há aliado. Não mande sair da base com inimigos dentro dela.
+- Não conte com o Teleporte: não dá para saber se está pronto. Não o cite.
 - Não escreva segundos nem quantidades de ouro na fala: elas envelhecem até a hora de falar.
 - A fala precisa ser verdadeira quando a condição acontecer. Não descreva como atual algo que pode ter mudado.
 - Compare o nível. FRACO: "Joguem em volta do dragão e tomem cuidado com o Darius." FORTE: "O Darius está sozinho no top: ele não chega no dragão. Empurra o mid e desce com o Viego agora."
@@ -131,6 +138,8 @@ def parse_plan(raw: str) -> StrategicPlan | None:
         when = str(item.get("quando", "")).strip().upper()
         line = " ".join(str(item.get("fala", "") or "").split())
         stale_numbers = re.search(r"\d+\s*(s\b|seg|de ouro|g\b)", line, flags=re.IGNORECASE)
+        if re.search(r"\b(teleporte|teleport|tp)\b", line, flags=re.IGNORECASE):
+            continue  # a recarga dos feitiços não está em nenhuma API: seria chute
         if when not in CONDITIONS or not line or stale_numbers or is_generic(line) or len(line.split()) > MAX_WORDS:
             continue
         calls.append(PlannedCall(when, line))
@@ -139,10 +148,21 @@ def parse_plan(raw: str) -> StrategicPlan | None:
     )
 
 
+def _world(snap: GameSnapshot) -> tuple[object, ...]:
+    """O que muda o plano de verdade: torres, bases e objetivos grandes."""
+    towers = read_towers(snap)
+    epics = sum(ev.name in {"DragonKill", "BaronKill", "HeraldKill"} for ev in snap.events)
+    bases = tuple((b.inhibs_down, b.nexus_towers_down) for b in (read_base(snap, True), read_base(snap, False)))
+    return tuple(towers.ally.values()), tuple(towers.enemy.values()), bases, epics
+
+
 def _fingerprint(snap: GameSnapshot) -> tuple[object, ...]:
     dead = frozenset((p.team, p.champion) for p in (*snap.allies, *snap.enemies) if p.is_dead)
-    towers = read_towers(snap)
-    return dead, tuple(towers.ally.values()), tuple(towers.enemy.values()), snap.phase
+    return dead, _world(snap), snap.phase
+
+
+def _my_deaths(snap: GameSnapshot) -> int:
+    return sum(ev.name == "ChampionKill" and snap.player_by_name(ev.victim) is snap.me for ev in snap.events)
 
 
 class Strategist:
@@ -157,6 +177,11 @@ class Strategist:
             self._plan: StrategicPlan | None = None
             self._made_at_s = -9999.0
             self._basis: tuple[object, ...] = ()
+            self._basis_world: tuple[object, ...] = ()
+            self._basis_death = 0  # número da morte do jogador que esta análise estudou (0 = estava vivo)
+            self._world: tuple[object, ...] = ()
+            self._started_at_s = -9999.0
+            self._urgent = False
             self._next_at_s = 100.0
             self._respawned_at_s = -9999.0
             self._was_dead = False
@@ -168,14 +193,30 @@ class Strategist:
         with self._lock:
             if self._was_dead and not snap.me.is_dead:
                 self._respawned_at_s = snap.game_time_s
+            if snap.me.is_dead and not self._was_dead:
+                self._urgent = snap.me.respawn_timer >= MIN_RESPAWN_TO_THINK_S
             self._was_dead = snap.me.is_dead
+            world = _world(snap)
+            if self._world and world != self._world:
+                self._urgent = True  # caiu torre ou objetivo: o plano antigo não vale mais
+            self._world = world
 
-    def begin(self, snap: GameSnapshot) -> int:
+    def begin(self, snap: GameSnapshot, seen: Sightings | None = None) -> int:
         """Reserva a vez de pensar. Devolve o número da partida, ou 0 se ainda não é hora."""
         with self._lock:
-            if self._thinking or snap.game_time_s < self._next_at_s or not snap.is_summoners_rift:
+            if self._thinking or not snap.is_summoners_rift or siege(snap, seen):
+                return 0
+            now_s = snap.game_time_s
+            urgent = self._urgent and now_s >= 100.0
+            if snap.me.is_dead and self._basis_death != _my_deaths(snap):
+                gap = 0.0  # a morte não espera: a análise precisa chegar antes de ele nascer
+            else:
+                gap = MIN_RETHINK_S
+            if not (urgent and now_s - self._started_at_s >= gap) and now_s < self._next_at_s:
                 return 0
             self._thinking = True
+            self._urgent = False
+            self._started_at_s = now_s
             return self._epoch
 
     def finish(self, epoch: int, basis: GameSnapshot, plan: StrategicPlan | None, now_s: float, interval_s: float) -> bool:
@@ -188,6 +229,8 @@ class Strategist:
             if plan is None:
                 return False
             self._plan, self._made_at_s, self._basis = plan, basis.game_time_s, _fingerprint(basis)
+            self._basis_world = _world(basis)
+            self._basis_death = _my_deaths(basis) if basis.me.is_dead else 0
             return True
 
     # --- O que o plano diz -----------------------------------------------------------
@@ -203,12 +246,12 @@ class Strategist:
         """Call cuja condição acabou de se cumprir e que ainda não contradiz o jogo."""
         now_s = snap.game_time_s
         with self._lock:
-            if self._plan is None or now_s - self._made_at_s > PLAN_MAX_AGE_S:
+            if self._plan is None or now_s - self._made_at_s > PLAN_MAX_AGE_S or _world(snap) != self._basis_world:
                 return None
             for call in self._plan.calls:
                 if call.used or not self._holds(call.when, snap, windows, seen):
                     continue
-                if contradiction(call.text, snap):
+                if contradiction(call.text, snap, seen) or crowded(call.text, snap, seen):
                     call.used = True
                     continue
                 return call
@@ -216,8 +259,10 @@ class Strategist:
 
     def _holds(self, when: str, snap: GameSnapshot, windows: dict[str, float], seen: Sightings) -> bool:
         me_dead = snap.me.is_dead
+        if when in {"JOGADOR_MORTO", "JOGADOR_NASCEU"} and self._basis_death != _my_deaths(snap):
+            return False  # preparada antes desta morte: não tem nada a ver com ela
         if when == "JOGADOR_MORTO":
-            return me_dead and snap.me.respawn_timer >= 10.0
+            return me_dead and snap.me.respawn_timer >= 5.0
         if when == "AGORA":
             return snap.game_time_s - self._made_at_s <= NOW_MAX_AGE_S and _fingerprint(snap) == self._basis
         if me_dead:

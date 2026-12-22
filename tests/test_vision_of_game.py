@@ -1,0 +1,236 @@
+"""Erros de uma partida real (Irelia x Lux, 32:46): o Jarvis falava sem ver o que estava acontecendo."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from match5 import kill, match, tower  # noqa: E402
+
+from jarvis_coach.brain import PROACTIVE_TIMEOUT_MS, GeminiBrain, _quota_detail  # noqa: E402
+from jarvis_coach.config import Config  # noqa: E402
+from jarvis_coach.facts import contradiction, crowded, read_base, read_towers, siege, situation  # noqa: E402
+from jarvis_coach.live_api import parse_allgamedata  # noqa: E402
+from jarvis_coach.screen import ScreenCapture  # noqa: E402
+from jarvis_coach.simulator import _build_payload  # noqa: E402
+from jarvis_coach.strategist import PlannedCall, StrategicPlan, Strategist, parse_plan  # noqa: E402
+from jarvis_coach.triggers import CoachTrigger, TriggerEngine  # noqa: E402
+
+
+def inhib(i: int, t: float, name: str) -> dict:
+    return {"EventID": i, "EventName": "InhibKilled", "EventTime": float(t), "KillerName": "I1", "InhibKilled": name, "Assisters": []}
+
+
+# Nomes exatamente como a Riot mandou no fim daquela partida
+END = [
+    tower(1, 933, "Turret_TOrder_L1_P3_1242677625_0_1073742037"),
+    tower(2, 1203, "Turret_TOrder_L1_P2_1225900006_0_1073741867"),
+    tower(3, 1309, "Turret_TOrder_L1_P1_1209122387_0_1073741875"),
+    inhib(4, 1912, "Inhib_TOrder_L1_P1_2786523670_0_1073741906"),
+    inhib(5, 1937, "Inhib_TOrder_L0_P1_2971077479_0_1073741986"),
+    tower(6, 1949, "Turret_TOrder_L1_P4_3675873665_0_1073741922"),
+    tower(7, 1954, "Turret_TOrder_L1_P5_3625540808_0_1073741958"),
+]
+LOST_FIGHT = [kill(20, 1928, "I1", "A2"), kill(21, 1946, "I0", "A3"), kill(22, 1947, "I0", "A4")]
+
+
+def _engine(**seen) -> TriggerEngine:
+    engine = TriggerEngine(Config(gemini_api_key="x", enable_vision=False))
+    engine._match_start_sent = True
+    engine.sightings = lambda: seen
+    return engine
+
+
+class TestSiege(unittest.TestCase):
+    def test_nexus_under_attack_is_the_only_subject(self) -> None:
+        dead = {"A2": 29, "A3": 21, "A4": 44}
+        snap = match(1955, dead, END + LOST_FIGHT)
+        self.assertEqual(siege(snap), "nexus")
+        self.assertEqual(read_base(snap, True).nexus_towers_down, 2)
+        self.assertIn("ATACANDO O SEU NEXUS", situation(snap))
+        self.assertTrue(contradiction("Não contesta o Barão Nashor, segura a base com o time.", snap))
+        self.assertFalse(contradiction("Volta e limpa os minions do Nexus.", snap))
+        trigger = _engine().evaluate(snap)
+        self.assertEqual(trigger.kind, "BASE_UNDER_ATTACK")
+        self.assertIn("Nexus", trigger.line)
+        self.assertNotIn("Barão", trigger.line)
+
+    def test_dead_player_hears_nothing_during_the_siege(self) -> None:
+        snap = match(1955, {"Eu": 45, "A2": 29, "A3": 21, "A4": 44}, END + LOST_FIGHT)
+        self.assertIsNone(_engine().evaluate(snap))
+
+    def test_siege_ends_and_inhibitor_comes_back(self) -> None:
+        self.assertEqual(siege(match(1700, events=END[:3])), "")
+        self.assertEqual(siege(match(1913, events=END[:4])), "base")
+        self.assertEqual(siege(match(1913, {f"I{i}": 30 for i in range(5)}, END[:4])), "")  # ace: acabou o cerco
+        self.assertEqual(read_base(match(2300, events=END[:4]), True).inhibs_down, ())
+
+    def test_enemies_seen_inside_the_base_count(self) -> None:
+        seen = {"Sona": ("BASE_ALIADA", 1.0), "Lux": ("BASE_ALIADA", 2.0)}
+        self.assertEqual(siege(match(1700, events=END[:3]), seen), "base")
+        self.assertEqual(siege(match(500), seen), "")  # torres de pé: é só alguém passando perto
+
+    def test_nexus_towers_are_not_mid_towers(self) -> None:
+        self.assertEqual(read_towers(match(1955, events=END[5:])).ally["MID"], 0)
+
+
+class TestWhereEnemiesAre(unittest.TestCase):
+    def test_does_not_send_player_into_a_crowd(self) -> None:
+        snap = match(1550)
+        mid = {"Lux": ("MID_LANE", 2.0), "Caitlyn": ("MID_LANE", 6.0), "Darius": ("TOP_LANE", 80.0)}
+        for line in ("Limpa o mid e espera o time.", "Quando nascer, limpa primeiro o mid.", "Empurra a wave do mid."):
+            self.assertIn("no mid", crowded(line, snap, mid), line)
+        self.assertEqual(crowded("Não vai pro mid agora.", snap, mid), "")
+        self.assertEqual(crowded("Limpa o mid.", snap, {"Lux": ("MID_LANE", 40.0), "Caitlyn": ("MID_LANE", 41.0)}), "")
+
+    def test_does_not_send_player_to_who_keeps_killing_them(self) -> None:
+        """"Puxa o top" com o Jax no top, que já tinha matado o jogador."""
+        top = {"Darius": ("TOP_LANE", 3.0)}
+        beaten = match(1650, events=[kill(1, 1532, "I1", "Eu")])
+        self.assertIn("Darius está no top", crowded("Puxa o top agora.", beaten, top))
+        self.assertEqual(crowded("Puxa o top agora.", match(1650), top), "")
+
+    def test_lane_opponent_in_mid_is_normal_early(self) -> None:
+        self.assertEqual(crowded("Empurra a wave do mid.", match(400), {"Yasuo": ("MID_LANE", 1.0)}), "")
+
+    def test_lost_fight_does_not_point_to_the_crowded_mid(self) -> None:
+        events = [kill(1, 1500, "I0", "A1"), kill(2, 1501, "I0", "A2"), kill(3, 1502, "I0", "A3")]
+        dead = {"A1": 30, "A2": 28, "A3": 31}
+        line = _engine(Yasuo=("MID_LANE", 1.0), Lux=("MID_LANE", 1.0)).evaluate(match(1507, dead, events)).line
+        self.assertIn("dentro da base", line)
+
+    def test_teleport_is_never_promised(self) -> None:
+        snap = match(1650)
+        for line in ("Você tem Flash e Teleporte prontos.", "Puxa o top com Teleporte guardado."):
+            self.assertTrue(contradiction(line, snap), line)
+        plan = parse_plan(json.dumps({"calls": [{"quando": "AGORA", "fala": "Puxa o bot e volta de Teleporte pro Barão com o Viego."}]}))
+        self.assertEqual(plan.calls, [])
+
+
+class TestDeathAndStrategy(unittest.TestCase):
+    LINE = "A Lux te prendeu no rio sem visão: compra Botas de Mercúrio contra ela."
+
+    def test_only_analysis_of_this_death_is_spoken(self) -> None:
+        engine = _engine()
+        before = match(1500)
+        engine.evaluate(before)
+        stale = StrategicPlan("", "", [PlannedCall("JOGADOR_MORTO", "Compra Espada Longa e limpa o mid quando nascer.")])
+        engine.strategist.finish(engine.strategist.begin(before), before, stale, 1505, 90)
+        dead = match(1510, {"Eu": 35}, [kill(1, 1509, "I4", "Eu", "I0")])
+        self.assertIsNone(engine.evaluate(dead))  # preparada antes de morrer: não tem a ver com esta morte
+
+        epoch = engine.strategist.begin(dead)
+        self.assertTrue(epoch)  # a morte chama uma análise nova na hora
+        engine.strategist.finish(epoch, dead, StrategicPlan("", "", [PlannedCall("JOGADOR_MORTO", self.LINE)]), 1522, 90)
+        spoken = engine.evaluate(match(1522, {"Eu": 23}, [kill(1, 1509, "I4", "Eu", "I0")]))
+        self.assertEqual(spoken.line, self.LINE)
+        engine.mark_spoken(1522)
+        self.assertIsNone(engine.evaluate(match(1530, {"Eu": 15}, [kill(1, 1509, "I4", "Eu", "I0")])))
+
+    def test_plan_dies_when_the_map_changes(self) -> None:
+        strategist = Strategist()
+        basis = match(1500)
+        plan = StrategicPlan("", "", [PlannedCall("BARAO_VIVO", "Chama o Viego pro Barão.")])
+        strategist.finish(strategist.begin(basis), basis, plan, 1510, 90)
+        windows = {"Barão Nashor": -5.0}
+        self.assertIsNotNone(strategist.ready_call(match(1520), windows, {}))
+        self.assertIsNone(strategist.ready_call(match(1520, events=[tower(1, 1519, "Turret_TOrder_L1_P3_1")]), windows, {}))
+
+    def test_second_goal_waits_for_the_first(self) -> None:
+        """"Barão agora" e, 12 segundos depois, "desce pro Dragão": o jogador não sabe a quem obedecer."""
+        engine = _engine()
+        engine._pending_line = "Três deles mortos por 34 segundos. Barão agora."
+        engine.mark_spoken(1500)
+        dragon = CoachTrigger("STRATEGY", line="Desce com o Viego pro Dragão antes da Lux.")
+        self.assertTrue(engine._pointless(dragon, match(1512)))
+        self.assertFalse(engine._pointless(dragon, match(1560)))
+
+    def test_similar_sentence_about_another_goal_is_not_a_repeat(self) -> None:
+        engine = _engine()
+        engine._pending_line = "Quatro deles mortos por 31 segundos. Dragão agora."
+        engine.mark_spoken(1500)
+        baron = CoachTrigger("AFTER_FIGHT", line="Três deles mortos por 34 segundos. Barão agora.")
+        self.assertFalse(engine._pointless(baron, match(1590)))
+
+    def test_slow_damage_is_combat(self) -> None:
+        engine = _engine()
+        for t, hp in ((1500, 0.9), (1501, 0.85), (1502, 0.8), (1503, 0.75)):
+            engine.evaluate(match(t, hp=hp))
+        self.assertTrue(engine.combat.in_combat(1504))
+
+
+class TestNamesAndBrain(unittest.TestCase):
+    def test_player_with_different_name_in_events_is_recognised(self) -> None:
+        """Toda morte para o Maokai virava "essa foi pra torre ou minions"."""
+        payload = _build_payload(900.0, 9, 300, 700, 1000, 80, (0, 1, 0))
+        rival = next(p for p in payload["allPlayers"] if p["championName"] == "Lee Sin")
+        rival["scores"].update(kills=1, deaths=0, assists=0)
+        payload["events"] = {"Events": [
+            {"EventID": 1, "EventName": "ChampionKill", "EventTime": 800.0, "KillerName": "nome diferente", "VictimName": "Arthur", "Assisters": []},
+            {"EventID": 2, "EventName": "ChampionKill", "EventTime": 850.0, "KillerName": "Turret_T1_C_05_A", "VictimName": "Arthur", "Assisters": []},
+        ]}
+        snap = parse_allgamedata(payload)
+        self.assertEqual(snap.player_by_name(snap.events[0].killer).champion, "Lee Sin")
+        self.assertIsNone(snap.player_by_name(snap.events[1].killer))
+
+    def test_gemini_deadline_is_accepted_by_google(self) -> None:
+        self.assertGreaterEqual(PROACTIVE_TIMEOUT_MS, 10_000)  # com 6s o Google recusava toda leitura de wave
+
+    def test_quota_log_says_which_limit(self) -> None:
+        message = "429 RESOURCE_EXHAUSTED " + "x" * 300 + "'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'"
+        self.assertIn("PerDay", _quota_detail(message))
+
+    def _brain(self, answer: dict) -> tuple[GeminiBrain, list]:
+        requests: list = []
+        body = {"model": "claude-haiku-5-5", "stop_reason": "end_turn", "usage": {"input_tokens": 2000, "output_tokens": 80},
+                "content": [{"type": "text", "text": json.dumps(answer)}]}
+
+        def _open(request, timeout):
+            requests.append(json.loads(request.data))
+            return io.BytesIO(json.dumps(body).encode())
+
+        brain = GeminiBrain(Config(gemini_api_key="x", claude_api_key="sk-ant-teste"), client=SimpleNamespace())
+        brain.claude._open = _open
+        brain.on_log = lambda _m: None
+        return brain, requests
+
+    def test_glance_blocks_what_the_screen_contradicts(self) -> None:
+        capture = ScreenCapture(lane_jpeg=b"tela", minimap_jpeg=b"mapa", src_width=1, src_height=1)
+        view = {"onde_esta_o_jogador": "mid", "em_luta": False, "inimigos_no_destino": 4, "faz_sentido": False, "motivo": "quatro inimigos no mid"}
+        brain, requests = self._brain(view)
+        self.assertEqual(brain.glance("Limpa o mid.", match(1500), "", capture), "quatro inimigos no mid")
+        self.assertEqual(requests[0]["model"], "claude-haiku-5-5")
+        self.assertLess(brain.claude.spent_usd, 0.001)
+        brain, _ = self._brain({**view, "faz_sentido": True})
+        self.assertEqual(brain.glance("Limpa o mid.", match(1500), "", capture), "")
+        brain, _ = self._brain({**view, "faz_sentido": True, "em_luta": True})
+        self.assertTrue(brain.glance("Limpa o mid.", match(1500), "", capture))
+
+    def test_glance_failure_does_not_mute_jarvis(self) -> None:
+        brain, _ = self._brain({})
+        capture = ScreenCapture(lane_jpeg=b"t", minimap_jpeg=b"m", src_width=1, src_height=1)
+
+        def _down(*_a, **_k):
+            raise TimeoutError
+
+        brain.claude._open = _down
+        self.assertEqual(brain.glance("Barão agora.", match(1500), "", capture), "")
+
+    def test_wave_reading_uses_fast_claude_before_gemini(self) -> None:
+        brain, requests = self._brain({"falar": True, "prioridade": "normal", "fala": "A wave deles está maior: segura perto da sua torre."})
+        brain._build_parts = lambda *a, **k: []  # type: ignore[method-assign]
+        brain._generate = lambda *a, **k: self.fail("não devia gastar a cota do Gemini")  # type: ignore[method-assign]
+        capture = ScreenCapture(lane_jpeg=b"b", minimap_jpeg=b"c", src_width=1, src_height=1, prev_lane_jpeg=b"a")
+        decision = brain.proactive_check(match(400), CoachTrigger("WAVE_CHECK", "leia a wave", needs_vision=True), "", capture)
+        self.assertTrue(decision.speak)
+        self.assertEqual([b["type"] for b in requests[0]["messages"][0]["content"]], ["image", "image", "image", "text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

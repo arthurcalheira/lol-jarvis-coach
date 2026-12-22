@@ -112,6 +112,7 @@ class Config:
     claude_api_key: str = ""
     claude_model: str = "claude-opus-5-6"
     claude_effort: str = "medium"
+    claude_fast_model: str = "claude-haiku-5-5"  # olha a tela antes de cada call de macro e lê a wave
     claude_max_usd_per_match: float = 1.0
 
     # Perfil do jogador (Mono Irelia Mid + reservas Akali / Ahri)
@@ -219,6 +220,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         tts_engine = "auto"
 
     claude_model = os.environ.get("JARVIS_CLAUDE_MODEL", "").strip() or "opus"
+    claude_fast = os.environ.get("JARVIS_CLAUDE_FAST_MODEL", "").strip() or "haiku"
     claude_effort = os.environ.get("JARVIS_CLAUDE_EFFORT", "medium").strip().lower()
     if claude_effort not in {"low", "medium", "high", "xhigh", "max"}:
         claude_effort = "medium"
@@ -250,6 +252,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         claude_api_key=os.environ.get("JARVIS_CLAUDE_API_KEY", "").strip(),
         claude_model=CLAUDE_ALIASES.get(claude_model.lower(), claude_model),
         claude_effort=claude_effort,
+        claude_fast_model=CLAUDE_ALIASES.get(claude_fast.lower(), claude_fast),
         claude_max_usd_per_match=_env_float("JARVIS_CLAUDE_MAX_USD_PER_MATCH", 1.0, minimum=0.0),
         role=role,
         player_rank=os.environ.get("PLAYER_RANK", "Prata/Ouro").strip() or "Prata/Ouro",

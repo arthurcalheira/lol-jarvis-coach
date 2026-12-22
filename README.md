@@ -1,10 +1,10 @@
-# LoL Jarvis Coach v4.3
+# LoL Jarvis Coach v4.4
 
 Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvis do Homem de Ferro** com leitura tática de **Mid Lane Challenger** — projetado para rodar no **Windows 11 sem placa de vídeo dedicada (720p a 60 FPS)** usando pouca CPU e RAM e **custo R$ 0** no Free Tier do Google AI Studio.
 
 ---
 
-## O que o Jarvis v4.3 faz por você
+## O que o Jarvis v4.4 faz por você
 
 - **Voz natural de estúdio com jargões de LoL BR (`gemini-live-1` GA + `gemini-3.8-flash-lite-tts` — R$ 0):**
   - No modo Live (`~0,4s` TTFA), usa a voz **`Orus`** (ou qualquer uma das **107 vozes nativas `pt-BR`** via `--list-voices`) com **barge-in real (<10 ms)** e vocabulário customizado de LoL BR para entender e pronunciar termos como *wave, slow push, freeze, gank, ward, roam, spike, BORK, Cetro Vampírico* com naturalidade de Discord.
@@ -14,7 +14,10 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
 - **Inteligência Mid Lane Challenger + Riot Data Dragon ao vivo (PT-BR):**
   - Baixa e cacheia automaticamente `pt_BR/champion.json` e `pt_BR/item.json` do patch atual da Riot (cobre todos os 170+ campeões e clientes em português como *Bardo*, *Nunu e Willump*).
   - Calcula o **relógio exato de waves e Waves de Canhão (Season 2026)**, janela do **1º gank (02:20–02:55)**, alerta imediato quando o **Mid inimigo bate nível 6 antes de você**, **próximo item / ouro exato que falta** baseado nos componentes do seu inventário, contra-itemização (RM/Armadura/anti-cura) e **troca Mid → Side lane** quando cai a primeira torre do Bot.
-- **Calls prontas, sem IA no meio:** morte, luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
+- **Olha a tela antes de falar (com chave do Claude):** antes de cada call de macro, um modelo rápido confere na sua tela se ela faz sentido naquele instante: se você está em luta, se há inimigos onde a frase manda ir, se a base está sendo atacada. Se não fizer, ele fica quieto e anota o motivo no log.
+- **Base e Nexus primeiro:** com inimigos na sua base, nenhum outro assunto é falado.
+- **Morte sem frase pronta:** ao morrer, a IA analisa aquela morte enquanto a tela está cinza. Se não der tempo, ele não fala.
+- **Calls prontas, sem IA no meio:** luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
 - **Estrategista em segundo plano:** o Gemini Helium com raciocínio alto lê a partida inteira a cada ~90 s (quem carrega, quem é pego sozinho, se a vantagem cresce ou some) e deixa calls de macro preparadas, cada uma com sua condição. O programa solta a frase quando a condição acontece. Opcional e **pago**: colando uma chave da Anthropic em `JARVIS_CLAUDE_API_KEY` no `.env`, o Claude faz essa análise no lugar do Gemini, com limite de gasto por partida (`JARVIS_CLAUDE_MAX_USD_PER_MATCH`, padrão US$ 1). Se ele falhar ou o limite acabar, o Gemini assume.
 - **Escolher quem faz a análise de macro:** sem chave do Claude, é o Gemini Helium (grátis). Com a chave, `JARVIS_CLAUDE_MODEL=opus` ou `sonnet` no `.env`. A tela de abertura mostra qual está ativo.
 - **Guia de macro por situação:** o Jarvis recebe só as regras que valem agora: fase do jogo, time na frente ou atrás, gente a mais ou a menos, base aberta e o papel do seu campeão.
@@ -28,7 +31,7 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
 - **Coach de Champ Select automático (LCU somente leitura):** detecta o draft automaticamente, dá dica de pick/runa/feitiço e prepara um **dossiê pré-jogo** para a partida.
 - **Push-to-Talk (`MOUSE4` / `F6`) OU Mãos-Livres (`F7`):** pergunte qualquer coisa no meio da partida sem tirar a mão do teclado (VAD leve por RMS ~0,04% CPU com anti-eco).
 - **Relatório pós-jogo automático:** salva resumo em `logs/partidas/` com 1 hábito concreto para a próxima partida.
-- **Log completo de cada partida:** `logs/partidas/*_log.txt` mostra o que o Jarvis sabia, o que falou, quanto demorou e qual modelo respondeu (guarda as últimas 20). Falou besteira? É esse arquivo que explica por quê.
+- **Log completo de cada partida:** `logs/partidas/*_log.txt` mostra o que o Jarvis sabia, o que falou, quanto demorou e qual modelo respondeu (guarda as últimas 20). Ao lado ficam 4 recortes do minimapa, que ajudam a melhorar o rastreador. Falou besteira? É esse arquivo que explica por quê.
 
 ---
 

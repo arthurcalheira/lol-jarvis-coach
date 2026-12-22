@@ -1,4 +1,4 @@
-"""Interface de linha de comando do LoL Jarvis Coach v4.3."""
+"""Interface de linha de comando do LoL Jarvis Coach v4.4."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import time
 
 from . import __version__
 from .audio_in import PushToTalkRecorder
-from .brain import GeminiBrain
+from .brain import FAST_TOKENS, GLANCE_SCHEMA, GeminiBrain
+from .claude_api import ClaudeError
 from .coach import JarvisCoach
 from .config import Config, load_config
 from .ddragon import DataDragonClient
@@ -94,6 +95,22 @@ def _test_claude(config: Config) -> int:
     print(f"Leitura: {plan.reading}\nPlano: {plan.plan}")
     for call in plan.calls:
         print(f"- [{call.when}] {call.text}")
+    # O modelo rápido olha a tela antes de cada call: precisa responder em poucos segundos.
+    quick = ""
+    try:
+        quick = brain.claude.ask_json(
+            "Responda só o JSON pedido.",
+            "A partida está em 5 contra 5 e ninguém está na base. A frase 'Barão agora' faz sentido?",
+            GLANCE_SCHEMA,
+            [],
+            model=config.claude_fast_model,
+            effort="low",
+            max_tokens=FAST_TOKENS,
+        )
+    except ClaudeError as exc:
+        print(f"[CLAUDE] {exc}")
+    if not quick:
+        print(f"[AVISO] O modelo rápido ({config.claude_fast_model}) não respondeu; as calls sairão sem conferir a tela.")
     print("Claude funcionando: ele será usado no estrategista da próxima partida.")
     return 0
 
@@ -101,7 +118,7 @@ def _test_claude(config: Config) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jarvis_coach",
-        description="LoL Jarvis Coach v4.3 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
+        description="LoL Jarvis Coach v4.4 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
     )
     parser.add_argument("--version", action="version", version=f"lol-jarvis-coach {__version__}")
     parser.add_argument("--env", default=None, help="Caminho alternativo para o arquivo .env")

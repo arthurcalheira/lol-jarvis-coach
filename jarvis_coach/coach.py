@@ -28,7 +28,7 @@ from .ddragon import DataDragonClient
 from .hotkeys import GlobalHotkeyMonitor
 from .lcu import DraftSnapshot, LCUClient
 from .live_api import GameSnapshot, LiveClientAPI
-from .facts import contradiction, read_towers, situation
+from .facts import contradiction, crowded, read_base, read_towers, siege, situation
 from .live_brain import GeminiLiveSession
 from .match_log import MatchLog
 from .match_memory import MatchMemory
@@ -46,6 +46,10 @@ from .window_focus import enable_windows_dpi_awareness, is_lol_window_focused
 MATCH_LOST_AFTER_S = 25.0  # API muda por menos que isso é engasgo do PC, não fim de partida
 LIVE_SYNC_INTERVAL_S = 60.0
 MINIMAP_DEBUG_MAX_FILES = 400
+# Calls de macro: valem alguns segundos de espera para conferir na tela se fazem sentido.
+GLANCE_TRIGGERS = frozenset(
+    {"STRATEGY", "AFTER_FIGHT", "OBJECTIVE_SOON", "OBJECTIVE_FREE", "MAP_NUMBERS", "BUFF_TAKEN", "HIGH_GOLD_RECALL"}
+)
 
 
 class JarvisCoach:
@@ -117,7 +121,9 @@ class JarvisCoach:
         self._last_lcu_poll_t: float = 0.0
         self._last_live_sync_t: float = 0.0
         self._last_live_sync_state: tuple[object, ...] = ()
+        self._under_siege = ""
         self._logged_events: set[int] = set()
+        self._minimap_samples = 0
         self._last_state_log_s: float = -999.0
         self._match_notes: list[str] = []
         self._match_stop_event = threading.Event()
@@ -178,6 +184,7 @@ class JarvisCoach:
             match_memory=self.match_memory.render(include_dialog=include_dialog),
             analysis=self._analysis(snap),
             ddragon=self.ddragon,
+            seen=self.triggers.sightings(),
         )
 
     def _analysis(self, snap: GameSnapshot) -> str:
@@ -250,7 +257,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.3 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.4 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -523,10 +530,14 @@ class JarvisCoach:
         just_died = (
             self._in_match and snap.me.is_dead and self._last_snapshot is not None and not self._last_snapshot.me.is_dead
         )
+        under = siege(snap, self.triggers.sightings()) if self._in_match else ""
         self._last_snapshot = snap
         self._last_snapshot_at = time.monotonic()
         if just_died:
-            self._cut_stale_speech()
+            self._cut_stale_speech("o jogador morreu")
+        elif under and not self._under_siege:
+            self._cut_stale_speech("estão atacando a base")
+        self._under_siege = under
 
         if not self._in_match:
             self._in_match = True
@@ -540,6 +551,7 @@ class JarvisCoach:
             self.team_reader.reset()
             self._last_live_sync_state = ()
             self._logged_events = set()
+            self._minimap_samples = 0
             self._last_state_log_s = -999.0
             log_path = self.match_log.open(re.sub(r"[^A-Za-z0-9_-]", "", snap.me.champion))
             if log_path is not None:
@@ -592,12 +604,12 @@ class JarvisCoach:
             daemon=True,
         ).start()
 
-    def _cut_stale_speech(self) -> None:
-        """O jogador morreu: a frase em andamento era para quem estava vivo ("recua", "empurra")."""
+    def _cut_stale_speech(self, why: str) -> None:
+        """A frase em andamento era para uma situação que acabou de deixar de existir."""
         asked_recently = time.monotonic() - self._last_player_request_t < 10.0
         answering = self.live_session is not None and self.live_session.is_answering_player
         if self._is_jarvis_speaking and not answering and not asked_recently and not self.recorder.is_recording:
-            self._log("CHECK", "Fala cortada: o jogador morreu.")
+            self._log("CHECK", f"Fala cortada: {why}.")
             self._interrupt_all_voice()
 
     def _log_match_state(self, snap: GameSnapshot) -> None:
@@ -613,7 +625,7 @@ class JarvisCoach:
             self._last_state_log_s = snap.game_time_s
             self.match_log.write(
                 "ESTADO",
-                f"{snap.phase} | ouro {int(snap.my_gold)} | {situation(snap)} | "
+                f"{snap.phase} | ouro {int(snap.my_gold)} | {situation(snap, self.triggers.sightings())} | "
                 f"{self.triggers.objectives.summary_text(snap.game_time_s)} | "
                 f"{self.minimap_tracker.format_map_memory(self._game_now())}".replace("\n", " "),
             )
@@ -625,7 +637,7 @@ class JarvisCoach:
         if not self.config.enable_strategist or self._proactive_muted:
             return
         strategist = self.triggers.strategist
-        epoch = strategist.begin(snap)
+        epoch = strategist.begin(snap, self.triggers.sightings())
         if epoch:
             threading.Thread(target=self._think_macro, args=(snap, epoch), name="jarvis-macro", daemon=True).start()
 
@@ -648,6 +660,13 @@ class JarvisCoach:
             self._log("ESTRATEGISTA", f"{snap.clock} | Análise pronta em {time.monotonic() - started:.0f}s.")
             self.match_log.write("PLANO", f"{plan.reading} | {plan.plan} | {calls_text}")
 
+    def _fresh_facts(self, snap: GameSnapshot) -> str:
+        """Só o que é verdade neste segundo: quem vive, bases, e onde cada inimigo foi visto."""
+        where = self.minimap_tracker.format_map_memory(self._game_now(), max_age_s=40.0)
+        return "\n".join(
+            p for p in ("[Telemetria silenciosa — não responda]", situation(snap, self.triggers.sightings()), where) if p
+        )
+
     def _sync_live_context(self, snap: GameSnapshot) -> None:
         """Conta para a sessão Live o que mudou, em silêncio e só quando ninguém está falando.
 
@@ -663,6 +682,8 @@ class JarvisCoach:
             frozenset((p.team, p.champion) for p in (*snap.allies, *snap.enemies) if p.is_dead),
             tuple(towers.ally.values()),
             tuple(towers.enemy.values()),
+            read_base(snap, True).inhibs_down,
+            self._under_siege,
         )
         changed = bool(self._last_live_sync_state) and state != self._last_live_sync_state
         due = now_m - self._last_live_sync_t >= LIVE_SYNC_INTERVAL_S and not self.triggers.combat.in_combat(snap.game_time_s)
@@ -670,11 +691,11 @@ class JarvisCoach:
             if changed or not self._last_live_sync_state:
                 self._last_live_sync_state = state
             if changed:
-                self.live_session.sync_idle_context(f"[Telemetria silenciosa — não responda]\n{situation(snap)}")
+                self.live_session.sync_idle_context(self._fresh_facts(snap))
             return
         self._last_live_sync_state = state
         self._last_live_sync_t = now_m
-        parts = [situation(snap), self.triggers.strategist.context(snap.game_time_s)]
+        parts = [situation(snap, self.triggers.sightings()), self.triggers.strategist.context(snap.game_time_s)]
         parts += [snap.to_compact_context(self.triggers.objectives.summary_text(snap.game_time_s))]
         parts.append(self.minimap_tracker.format_map_memory(self._game_now()))
         news = self.match_memory.drain_updates(snap.game_time_s)
@@ -781,6 +802,7 @@ class JarvisCoach:
         for det in self.minimap_tracker.confirmed_now:
             if det.champion == jungler:
                 self.match_memory.note_sighting(self._game_now(), det.champion, ZONE_AT_PT.get(det.zone, det.zone))
+        self._save_minimap_sample(image)
         if self.config.minimap_debug:
             self._save_minimap_debug(image, self.minimap_tracker.confirmed_now, bool(alerts))
         for alert in alerts:
@@ -797,6 +819,16 @@ class JarvisCoach:
             "Se estiver em Tela Cheia, use Sem Moldura; voz, ouro, itens e objetivos continuam funcionando.",
         )
         self._say_direct("Não estou conseguindo ver sua tela. O resto continua funcionando.", cache_key="sem_tela")
+
+    def _save_minimap_sample(self, image: Any) -> None:
+        """Quatro recortes por partida, ao lado do log: mostram a cor real dos ícones para melhorar o rastreador."""
+        times = (240.0, 600.0, 1080.0, 1500.0)
+        if self._minimap_samples >= len(times) or self._game_now() < times[self._minimap_samples]:
+            return
+        self._minimap_samples += 1
+        path = self.match_log.sibling(f"minimapa_{self._minimap_samples}.png")
+        if path is not None:
+            image.save(path)
 
     def _save_minimap_debug(self, image: Any, detections: list[MinimapDetection], alerted: bool) -> None:
         """MINIMAP_DEBUG=true: guarda recortes reais para calibrar o rastreador depois."""
@@ -854,6 +886,11 @@ class JarvisCoach:
             return self.screen.capture_wave_pair(gap_s=self.config.wave_frame_gap_s)
         return self.screen.capture()
 
+    def _capture_now(self) -> ScreenCapture | None:
+        if not self.config.enable_vision or not is_lol_window_focused(require_focus=self.config.require_lol_focus):
+            return None
+        return self.screen.capture()
+
     def _still_worth_saying(self, snap: GameSnapshot, trigger: CoachTrigger, started_at: float) -> bool:
         """Confere de novo na hora de falar: capturar e pensar leva segundos, e o jogo não espera."""
         if self._proactive_muted or self.recorder.is_recording or self._last_player_request_t > started_at:
@@ -861,14 +898,16 @@ class JarvisCoach:
         latest = self._last_snapshot
         if not self._in_match or latest is None or self._is_jarvis_speaking:
             return False
-        # Frase pronta sai no mesmo instante em que o motor decidiu, e ele já pesou o combate.
-        if not trigger.line and trigger.kind != "DEATH_REVIEW" and self.triggers.combat.in_combat(self._game_now()):
+        # As frases que saem sem olhar a tela são ditas no instante da decisão, e o motor já pesou o combate.
+        if (not trigger.line or trigger.kind in GLANCE_TRIGGERS) and self.triggers.combat.in_combat(self._game_now()):
             return False
         if latest.me.is_dead != snap.me.is_dead:
             return False
-        if trigger.line and contradiction(trigger.line, latest):
-            return False
-        return time.monotonic() - started_at <= (12.0 if trigger.needs_vision else 6.0)
+        if trigger.line:
+            seen = self.triggers.sightings()
+            if contradiction(trigger.line, latest, seen) or crowded(trigger.line, latest, seen):
+                return False
+        return time.monotonic() - started_at <= (12.0 if trigger.needs_vision else 8.0)
 
     def _run_proactive_trigger(self, snap: GameSnapshot, trigger: CoachTrigger, force_speak: bool) -> None:
         started_at = time.monotonic()
@@ -881,6 +920,15 @@ class JarvisCoach:
             if not force_speak and not self._still_worth_saying(snap, trigger, started_at):
                 self.triggers.release(trigger)
                 return
+
+            if trigger.kind in GLANCE_TRIGGERS and not snap.me.is_dead and self.brain.claude.configured:
+                # O placar não mostra onde o jogador está nem o que ele está fazendo; a tela mostra.
+                looked = self._capture_now()
+                facts = f"{situation(snap, self.triggers.sightings())}\n{self.minimap_tracker.format_map_memory(self._game_now())}"
+                why_not = self.brain.glance(trigger.line, snap, facts, looked)
+                if why_not or not self._still_worth_saying(snap, trigger, started_at):
+                    self._log("CHECK", f"{snap.clock} | Não falei: {why_not or 'a situação mudou'}. ({trigger.line})")
+                    return
 
             if trigger.line:
                 self.triggers.mark_spoken(snap.game_time_s)
@@ -920,7 +968,12 @@ class JarvisCoach:
                     self._log("CHECK", f"{snap.clock} | Tela/mapa conferidos — sem alerta necessário.")
                 return
             latest = self._last_snapshot
-            wrong = contradiction(decision.text, latest) if latest is not None and not force_speak else ""
+            seen = self.triggers.sightings()
+            wrong = (
+                contradiction(decision.text, latest, seen) or crowded(decision.text, latest, seen)
+                if latest is not None and not force_speak
+                else ""
+            )
             if wrong or (not force_speak and not self._still_worth_saying(snap, trigger, started_at)):
                 self._log("CHECK", f"{snap.clock} | Call descartada: a situação mudou enquanto eu pensava.")
                 self.triggers.release(trigger)
@@ -957,6 +1010,9 @@ class JarvisCoach:
             # em paralelo com áudio ao vivo!). Os dados exatos já estão em sync + tool calling.
             if self.config.enable_vision:
                 threading.Thread(target=self._push_live_frame_only, daemon=True).start()
+            # Antes do áudio (nunca durante): sem isso ele responderia com o placar de até um minuto atrás.
+            if self._in_match and self._last_snapshot is not None:
+                self.live_session.sync_idle_context(self._fresh_facts(self._last_snapshot))
             self._ptt_live_drops = self.live_session.drops
             ok = self.recorder.start(on_pcm_chunk=self.live_session.send_audio_chunk)
             if ok:

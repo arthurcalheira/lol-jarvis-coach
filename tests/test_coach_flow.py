@@ -201,17 +201,6 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._proactive_muted = False
         self.assertEqual(engine.evaluate(self._snap(565.0)).kind, "OBJECTIVE_SOON")
 
-    def test_early_death_gets_review_despite_short_respawn(self) -> None:
-        self._start(200.0)
-        me = self.coach._last_snapshot.me.game_name
-        kill = {"EventID": 4, "EventName": "ChampionKill", "EventTime": 210.0, "KillerName": "InimigoMid", "VictimName": me, "Assisters": []}
-        payload = _build_payload(211.0, 3, 300, 0, 700, 20, (0, 1, 0), my_dead=True, respawn=10.0, events=[kill])
-        self.coach._handle_active_snapshot(parse_allgamedata(payload))
-        self._wait_idle()
-        self.assertEqual(self.brain_calls, [])  # frase pronta, sem esperar IA
-        self.assertEqual(len(self.speaker.said), 1)
-        self.assertIn("Você volta em 10 segundos", self.speaker.said[0])
-
     def test_player_request_that_fails_is_spoken_as_failure(self) -> None:
         snap = self._start()
         self.coach.brain.proactive_check = mock.Mock(side_effect=RuntimeError("503"))  # type: ignore[method-assign]
@@ -275,6 +264,32 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._handle_active_snapshot(self._snap(601.0))
         self.assertEqual(cuts, [])
         self.coach._handle_active_snapshot(self._snap(602.0, dead=True))
+        self.assertEqual(cuts, [1])
+
+    def test_macro_call_is_checked_against_the_screen(self) -> None:
+        snap = self._start(1500.0)
+        self.coach.brain.claude._key = "sk-ant-teste"
+        asked: list[str] = []
+        answer = {"why": "quatro inimigos no mid"}
+        self.coach.brain.glance = lambda line, *_a: asked.append(line) or answer["why"]  # type: ignore[method-assign]
+        line = "Chama o Viego e leva a segunda torre."
+        for why, said in (("quatro inimigos no mid", []), ("", [line])):
+            answer["why"] = why
+            self.coach._busy_lock.acquire()
+            self.coach._run_proactive_trigger(snap, CoachTrigger("STRATEGY", line=line), False)
+            self.assertEqual(self.speaker.said, said)
+        self.coach._busy_lock.acquire()
+        self.coach._run_proactive_trigger(snap, CoachTrigger("LOW_HP_DANGER", line="Sai da lane."), False)
+        self.assertEqual(asked, [line, line])  # aviso urgente não espera a conferência
+
+    def test_attack_on_the_base_cuts_other_subjects(self) -> None:
+        self._start(1500.0)
+        cuts: list[int] = []
+        self.speaker.interrupt = lambda: cuts.append(1)  # type: ignore[method-assign]
+        self.speaker.is_speaking = True
+        lost = {"EventID": 9, "EventName": "InhibKilled", "EventTime": 1501.0, "KillerName": "InimigoMid", "InhibKilled": "Inhib_TOrder_L1_P1_1"}
+        for t in (1502.0, 1503.0):
+            self.coach._handle_active_snapshot(self._snap(t, events=[lost]))
         self.assertEqual(cuts, [1])
 
     def test_gank_alert_is_not_given_to_a_dead_player(self) -> None:
@@ -412,6 +427,15 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._handle_active_snapshot(self._snap(603.0, dead=True))
         self.assertEqual(len(live.synced), 1)
         self.assertIn("ESTÁ MORTO", live.synced[0])
+
+    def test_ptt_sends_fresh_facts_before_the_audio(self) -> None:
+        live = _FakeLive()
+        self.coach.live_session = live  # type: ignore[assignment]
+        self._start(600.0)
+        live.synced.clear()
+        self.coach.recorder.start = lambda **_k: self.assertEqual(len(live.synced), 1) or True  # type: ignore[method-assign]
+        self.coach._on_ptt_down()
+        self.assertIn("SITUAÇÃO AGORA", live.synced[0])
 
     def test_ptt_resends_whole_question_if_connection_changed(self) -> None:
         live = _FakeLive()

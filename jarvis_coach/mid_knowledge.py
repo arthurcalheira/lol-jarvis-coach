@@ -580,11 +580,7 @@ def analyze_matchup_and_threats(snap: GameSnapshot, ddragon: DataDragonClient | 
 
     # 5. Troca Mid -> Side lane (mid game). No late a prioridade é número e objetivo, não side.
     if snap.phase == "mid_game" or (in_lane and snap.turrets_down(lane="BOT")):
-        tp_note = (
-            "Você tem TP: empurre side oposta ao objetivo e junte se precisar."
-            if has_spell(snap.me, "teleport", "teleporte")
-            else "Sem TP: jogue na side do MESMO lado do próximo objetivo."
-        )
+        tp_note = "jogue na side do MESMO lado do próximo objetivo; a oposta só com o Teleporte visivelmente pronto na tela."
         lines.append(f"MACRO MID GAME: {tp_note}")
     elif snap.phase == "late_game":
         lines.append(

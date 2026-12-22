@@ -20,7 +20,7 @@ from typing import Any, Callable
 from .config import Config
 from .claude_api import ClaudeClient, ClaudeError
 from .ddragon import DataDragonClient
-from .facts import contradiction, is_generic
+from .facts import contradiction, is_generic, is_repetitive
 from .lcu import DraftSnapshot
 from .live_api import GameSnapshot
 from .mid_knowledge import analyze_draft_for_pool
@@ -88,24 +88,10 @@ def split_ready_sentences(buffer: str, min_chars: int = 18) -> tuple[list[str], 
     return ready, remainder
 
 
-def _normalize_words(text: str) -> set[str]:
-    clean = re.sub(r"[^a-zà-ú0-9\s]", " ", text.lower())
-    return {w for w in clean.split() if len(w) >= 3}
-
-
-def is_repetitive(candidate: str, recent_lines: list[str], threshold: float = 0.68) -> bool:
-    """Evita que o Jarvis repita praticamente a mesma frase em check-ins seguidos."""
-    cand_words = _normalize_words(candidate)
-    if not cand_words:
-        return True
-    for prev in recent_lines[-3:]:
-        prev_words = _normalize_words(prev)
-        if not prev_words:
-            continue
-        overlap = len(cand_words & prev_words) / float(max(len(cand_words), len(prev_words)))
-        if overlap >= threshold:
-            return True
-    return False
+def _quota_detail(message: str) -> str:
+    """O que interessa num 429 é QUAL limite estourou (por minuto ou por dia), e isso vem no fim da mensagem."""
+    ids = re.findall(r"quotaId['\"]?: ?['\"]([^'\"]+)", message)
+    return f"limite {', '.join(sorted(set(ids)))}" if ids else message[:160]
 
 
 def parse_proactive_json(raw_text: str) -> CoachDecision:
@@ -143,7 +129,42 @@ def parse_proactive_json(raw_text: str) -> CoachDecision:
 
 REQUEST_TIMEOUT_MS = 15_000
 POSTGAME_TIMEOUT_MS = 60_000
-PROACTIVE_TIMEOUT_MS = 6_000  # aviso que ninguém pediu e demora mais que isso já perdeu a hora
+PROACTIVE_TIMEOUT_MS = 10_000  # o mínimo que o Gemini aceita; abaixo disso ele recusa o pedido (erro 400)
+PROACTIVE_BUDGET_S = 5.0  # passou disso, não vale começar a tentar outro modelo
+FAST_TOKENS = 1500
+FAST_TIMEOUT_S = 7.0
+
+DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {"falar": {"type": "boolean"}, "prioridade": {"type": "string", "enum": ["alta", "normal"]}, "fala": {"type": "string"}},
+    "required": ["falar", "prioridade", "fala"],
+    "additionalProperties": False,
+}
+GLANCE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "onde_esta_o_jogador": {"type": "string"},
+        "em_luta": {"type": "boolean"},
+        "inimigos_no_destino": {"type": "integer"},
+        "faz_sentido": {"type": "boolean"},
+        "motivo": {"type": "string"},
+    },
+    "required": ["onde_esta_o_jogador", "em_luta", "inimigos_no_destino", "faz_sentido", "motivo"],
+    "additionalProperties": False,
+}
+GLANCE_SYSTEM = """\
+Você confere, olhando a tela e o minimapa de League of Legends, se uma frase de coach faz sentido NESTE instante. \
+O jogador joga de {champion}. A imagem 1 é a tela dele; a imagem 2 é o minimapa ampliado (borda vermelha = inimigo).
+
+Responda faz_sentido = false se qualquer uma for verdade:
+- O jogador está no meio de uma luta, sendo perseguido ou perseguindo alguém.
+- A frase manda ir ou limpar um lugar onde há dois ou mais inimigos, ou onde ele chegaria sozinho contra eles.
+- A frase manda fazer algo com o time, e o time está longe ou ocupado com outra coisa.
+- Há inimigos na base dele e a frase fala de outra coisa.
+- A frase manda fazer o que ele já está fazendo, ou o que acabou de acontecer.
+- A tela contradiz a frase (feitiço em recarga, vida baixa, alguém citado como morto que está vivo).
+Se a imagem não mostra a partida (loja aberta, placar, tela preta), julgue só pelos dados. Na dúvida real, false: ficar \
+quieto é melhor que dar uma call errada. Escreva o motivo em até 12 palavras."""
 STRATEGIST_TIMEOUT_MS = 50_000
 MAX_COOLDOWN_S = 900.0
 
@@ -402,7 +423,7 @@ class GeminiBrain:
                     wait = self._rest_model(model_name, 45.0 if is_rl else 60.0)
                     reason = "limite do plano grátis (429)" if is_rl else "indisponível (503)"
                     then = f", usando {candidates[idx + 1]}" if idx + 1 < len(candidates) else ""
-                    self.on_log(f"{model_name}: {reason}; descansa {int(wait)}s{then}. Detalhe: {str(exc)[:160]}")
+                    self.on_log(f"{model_name}: {reason}; descansa {int(wait)}s{then}. Detalhe: {_quota_detail(str(exc))}")
                     break
 
         if saw_rate_limit:
@@ -543,14 +564,16 @@ class GeminiBrain:
         # Aviso que ninguém pediu tem pressa: só modelos que estão bem, e uma espera esgotada encerra.
         quick = not force_speak
         candidates = self._candidate_models(only_ready=True) if quick else None
-        if quick and not candidates:
-            return CoachDecision(speak=False, text="")
         timeout_ms = PROACTIVE_TIMEOUT_MS if quick else None
         level = self.config.thinking_proactive
-        budget_s = PROACTIVE_TIMEOUT_MS / 1000.0 - 1.0 if quick else FAILOVER_BUDGET_S
-        raw = self._generate(
-            parts, level, json_mode=True, timeout_ms=timeout_ms, candidates=candidates, budget_s=budget_s
-        )
+        budget_s = PROACTIVE_BUDGET_S if quick else FAILOVER_BUDGET_S
+        raw = self._claude_quick(self._system_prompt, prompt, DECISION_SCHEMA, capture) if quick else ""
+        if not raw:
+            if quick and not candidates:
+                return CoachDecision(speak=False, text="")
+            raw = self._generate(
+                parts, level, json_mode=True, timeout_ms=timeout_ms, candidates=candidates, budget_s=budget_s
+            )
         decision = parse_proactive_json(raw)
 
         wrong = contradiction(decision.text, snapshot) if decision.speak else ""
@@ -567,7 +590,7 @@ class GeminiBrain:
             if is_generic(decision.text):
                 self.on_log(f"Call genérica descartada: {decision.text}")
                 return CoachDecision(speak=False, text="")
-            if is_repetitive(decision.text, list(self._recent_calls)):
+            if is_repetitive(decision.text, list(self._recent_calls)[-4:]):
                 return CoachDecision(speak=False, text="")
 
         # Não guarda em _recent_calls aqui: a call ainda pode ser descartada antes de ser falada.
@@ -579,6 +602,42 @@ class GeminiBrain:
         from google.genai import types
 
         return types.Part.from_text(text=text)
+
+    def _claude_quick(self, system: str, prompt: str, schema: dict[str, Any], capture: ScreenCapture | None) -> str:
+        """Pergunta rápida ao modelo barato do Claude ("" se não há chave ou se ele falhou)."""
+        model = self.config.claude_fast_model
+        if not self.claude.available(model, FAST_TOKENS):
+            return ""
+        images = []
+        if capture is not None:
+            images = [j for j in (capture.prev_lane_jpeg, capture.lane_jpeg, capture.minimap_jpeg) if j is not None]
+            if capture.prev_lane_jpeg is not None:
+                prompt = f"Imagem 1: {capture.frame_gap_s:.1f}s atrás. Imagem 2: agora. Imagem 3: minimapa.\n\n{prompt}"
+        try:
+            return self.claude.ask_json(
+                system, prompt, schema, images, model=model, effort="low", max_tokens=FAST_TOKENS, timeout_s=FAST_TIMEOUT_S
+            )
+        except ClaudeError as exc:
+            self.on_log(f"Claude rápido: {exc}")
+            return ""
+
+    def glance(self, line: str, snapshot: GameSnapshot, facts: str, capture: ScreenCapture | None) -> str:
+        """Olha a tela antes de uma call de macro. Devolve o motivo para NÃO falar, ou "" se pode."""
+        if capture is None:
+            return ""
+        system = GLANCE_SYSTEM.format(champion=snapshot.me.champion)
+        raw = self._claude_quick(system, f'{facts}\n\nFRASE A CONFERIR: "{line}"', GLANCE_SCHEMA, capture)
+        try:
+            seen = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(seen, dict) or not seen:
+            return ""
+        verdict = "ok" if seen.get("faz_sentido") else "barrada"
+        self.on_log(f"Olhei a tela ({seen.get('onde_esta_o_jogador', '?')}): {verdict}. {seen.get('motivo', '')}")
+        if seen.get("faz_sentido") and not seen.get("em_luta"):
+            return ""
+        return str(seen.get("motivo") or "a tela não combina com a frase")
 
     def strategic_plan(
         self, context: str, capture: ScreenCapture | None = None, only_claude: bool = False
@@ -597,7 +656,7 @@ class GeminiBrain:
         if plan is None and not only_claude:
             plan = self._gemini_plan(system, f"{context}\n\n{memory}\n\n{STRATEGIST_FORMAT}", capture)
         if plan is not None:
-            plan.calls = [c for c in plan.calls if not is_repetitive(c.text, list(self._recent_calls))]
+            plan.calls = [c for c in plan.calls if not is_repetitive(c.text, list(self._recent_calls)[-4:])]
         return plan
 
     def _claude_plan(self, system: str, prompt: str, capture: ScreenCapture | None) -> StrategicPlan | None:

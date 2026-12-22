@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import ssl
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
@@ -269,7 +270,7 @@ class GameSnapshot:
                 f"Ouro no bolso: {int(self.my_gold)}g | CS: {self.me.cs} ({self.cs_per_min}/min) | "
                 f"KDA: {self.me.kda_str} | Morto: {'SIM (' + str(int(self.me.respawn_timer)) + 's)' if self.me.is_dead else 'NÃO'}"
             ),
-            f"Seus itens: {self.me.short_items_str()} | Feitiços: {', '.join(s for s in self.me.spells if s)}",
+            f"Seus itens: {self.me.short_items_str()} | Feitiços escolhidos (recarga desconhecida): {', '.join(s for s in self.me.spells if s)}",
         ]
 
         if self.lane_opponent:
@@ -277,7 +278,7 @@ class GameSnapshot:
             opp_status = f"MORTO ({int(opp.respawn_timer)}s)" if opp.is_dead else "vivo"
             lines.append(
                 f"OPONENTE DE ROTA: {opp.champion} nv{opp.level} ({opp_status}) | "
-                f"CS: {opp.cs} | KDA: {opp.kda_str} | Feitiços: {', '.join(s for s in opp.spells if s)} | "
+                f"CS: {opp.cs} | KDA: {opp.kda_str} | Feitiços escolhidos (recarga desconhecida): {', '.join(s for s in opp.spells if s)} | "
                 f"Itens: {opp.short_items_str()}"
             )
 
@@ -540,7 +541,7 @@ def parse_allgamedata(
         lane_opponent=_find_lane_opponent(me, enemies, preferred_role),
         enemy_jungler=_find_jungler(enemies),
         ally_jungler=_find_jungler(allies),
-        events=tuple(events),
+        events=tuple(_resolve_event_names(events, players)),
         my_keystone=my_keystone,
         my_attack_range=float(stats.get("attackRange", 0.0) or 0.0),
         my_ap=float(stats.get("abilityPower", 0.0) or 0.0),
@@ -550,6 +551,57 @@ def parse_allgamedata(
         my_mr=float(stats.get("magicResist", 0.0) or 0.0),
         my_move_speed=float(stats.get("moveSpeed", 0.0) or 0.0),
     )
+
+
+_NPC_HINTS = ("turret", "obelisk", "minion", "sru_", "barracks", "inhib", "nexus", "shrine")
+
+
+def _name_key(value: str) -> str:
+    folded = unicodedata.normalize("NFKC", value or "").split("#", 1)[0].casefold()
+    return "".join(c for c in folded if not c.isspace() and unicodedata.category(c) != "Cf")
+
+
+def _resolve_event_names(events: list[GameEvent], players: list[PlayerInfo]) -> list[GameEvent]:
+    """Troca os nomes dos eventos pelos nomes da lista de jogadores.
+
+    Às vezes a Riot escreve o mesmo jogador de um jeito no evento e de outro na lista, e toda morte causada
+    por ele parecia "torre ou minions". Se sobra um único nome sem dono e um único jogador que nunca apareceu
+    nos eventos com placar compatível, os dois são a mesma pessoa.
+    """
+    known: dict[str, str] = {}
+    for p in players:
+        for name in (p.riot_id, p.game_name, p.champion):
+            if _name_key(name):
+                known.setdefault(_name_key(name), p.riot_id or p.game_name)
+    kills = [ev for ev in events if ev.name == "ChampionKill"]
+    orphans: dict[str, list[int]] = {}
+    seen: set[str] = set()
+    for ev in kills:
+        for slot, name in ((0, ev.killer), (1, ev.victim), *((2, a) for a in ev.assisters)):
+            key = _name_key(name)
+            if not key or any(hint in key for hint in _NPC_HINTS):
+                continue
+            if key in known:
+                seen.add(known[key])
+            else:
+                orphans.setdefault(key, [0, 0, 0])[slot] += 1
+    unseen = [p for p in players if (p.riot_id or p.game_name) not in seen]
+    for key, counts in orphans.items():
+        fits = [p for p in unseen if [p.kills, p.deaths, p.assists] == counts]
+        if len(fits) != 1:  # o placar pode estar um passo à frente ou atrás do evento
+            fits = [p for p in unseen if all(abs(h - n) <= 1 for h, n in zip((p.kills, p.deaths, p.assists), counts))]
+        if len(orphans) == 1 and len(unseen) == 1:
+            fits = unseen
+        if len(fits) == 1:
+            known[key] = fits[0].riot_id or fits[0].game_name
+
+    def fix(name: str) -> str:
+        return known.get(_name_key(name), name)
+
+    return [
+        replace(ev, killer=fix(ev.killer), victim=fix(ev.victim), assisters=tuple(fix(a) for a in ev.assisters))
+        for ev in events
+    ]
 
 
 class LiveClientAPI:

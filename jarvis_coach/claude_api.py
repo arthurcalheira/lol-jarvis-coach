@@ -80,7 +80,7 @@ class ClaudeClient:
         self._open = opener
         self._lock = threading.Lock()
         self.spent_usd = 0.0
-        self._off_reason = ""
+        self._off: dict[str, str] = {}  # modelo -> motivo de estar parado nesta partida
 
     @property
     def configured(self) -> bool:
@@ -89,38 +89,47 @@ class ClaudeClient:
     def new_match(self) -> None:
         with self._lock:
             self.spent_usd = 0.0
-            self._off_reason = ""
+            self._off.clear()
 
-    def available(self) -> bool:
+    def available(self, model: str = "", max_tokens: int = MAX_TOKENS) -> bool:
         """Há chave, nada quebrado, e o pior caso da próxima análise ainda cabe no limite da partida."""
+        model = model or self.model
         if not self.configured:
             return False
         with self._lock:
-            if self._off_reason:
+            if model in self._off:
                 return False
-            if self.spent_usd + self._worst_case_usd() <= self.max_usd:
+            if self.spent_usd + self._worst_case_usd(model, max_tokens) <= self.max_usd:
                 return True
-            self._off_reason = "limite"
+            self._off[model] = "limite"
         self.on_log(
-            f"Claude pausado até a próxima partida: gastou cerca de US$ {self.spent_usd:.2f} "
-            f"e o limite é US$ {self.max_usd:.2f}. O Gemini assume o estrategista."
+            f"Claude ({model}) pausado até a próxima partida: gastou cerca de US$ {self.spent_usd:.2f} "
+            f"e o limite é US$ {self.max_usd:.2f}."
         )
         return False
 
-    def _worst_case_usd(self) -> float:
-        price_in, price_out = price_for(self.model)
-        return (INPUT_RESERVE_TOKENS * price_in + MAX_TOKENS * price_out) / 1_000_000
+    @staticmethod
+    def _worst_case_usd(model: str, max_tokens: int) -> float:
+        price_in, price_out = price_for(model)
+        return (INPUT_RESERVE_TOKENS * price_in + max_tokens * price_out) / 1_000_000
 
     def _charge(self, usd: float) -> None:
         with self._lock:
             self.spent_usd += usd
 
-    def _turn_off(self, reason: str) -> None:
-        with self._lock:
-            self._off_reason = reason
-
-    def ask_json(self, system: str, prompt: str, schema: dict[str, Any], images: list[bytes]) -> str:
+    def ask_json(
+        self,
+        system: str,
+        prompt: str,
+        schema: dict[str, Any],
+        images: list[bytes],
+        model: str = "",
+        effort: str = "",
+        max_tokens: int = MAX_TOKENS,
+        timeout_s: float = TIMEOUT_S,
+    ) -> str:
         """Uma pergunta, uma resposta em JSON (texto). Não repete sozinho: o jogo já teria mudado."""
+        model = model or self.model
         content: list[dict[str, Any]] = [
             {
                 "type": "image",
@@ -130,19 +139,19 @@ class ClaudeClient:
         ]
         content.append({"type": "text", "text": prompt})
         body = {
-            "model": self.model,
-            "max_tokens": MAX_TOKENS,
+            "model": model,
+            "max_tokens": max_tokens,
             # O sistema é igual a partida inteira: em cache, só a primeira análise paga o preço cheio dele.
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
+            "output_config": {"effort": effort or self.effort, "format": {"type": "json_schema", "schema": schema}},
             "messages": [{"role": "user", "content": content}],
         }
         started = time.monotonic()
-        data = self._post(body)
-        cost = cost_usd(str(data.get("model") or self.model), data.get("usage") or {})
+        data = self._post(body, timeout_s)
+        cost = cost_usd(str(data.get("model") or model), data.get("usage") or {})
         self._charge(cost)
         self.on_log(
-            f"Claude ({self.model}) respondeu em {time.monotonic() - started:.0f}s, cerca de US$ {cost:.3f} "
+            f"Claude ({model}) respondeu em {time.monotonic() - started:.1f}s, cerca de US$ {cost:.4f} "
             f"(partida: US$ {self.spent_usd:.2f} de {self.max_usd:.2f})."
         )
         stop = data.get("stop_reason")
@@ -153,7 +162,7 @@ class ClaudeClient:
             raise ClaudeError("resposta vazia")
         return texts[-1]
 
-    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _post(self, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         request = urllib.request.Request(
             API_URL,
             data=json.dumps(body).encode("utf-8"),
@@ -161,18 +170,19 @@ class ClaudeClient:
             method="POST",
         )
         try:
-            with self._open(request, timeout=TIMEOUT_S) as resp:
+            with self._open(request, timeout=timeout_s) as resp:
                 data = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             detail = self._error_detail(exc)
             reason = _FATAL_STATUS.get(exc.code)
             if reason:
-                self._turn_off(reason)
+                with self._lock:
+                    self._off[body["model"]] = reason
                 raise ClaudeError(f"{reason}; desligado até a próxima partida. Detalhe: {detail}") from None
             raise ClaudeError(f"indisponível agora (HTTP {exc.code}). Detalhe: {detail}") from None
         except (OSError, http.client.HTTPException) as exc:
             if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-                self._charge(self._worst_case_usd())  # pode ter sido cobrada mesmo sem a resposta chegar
+                self._charge(self._worst_case_usd(body["model"], body["max_tokens"]))  # pode ter sido cobrada mesmo sem a resposta chegar
             raise ClaudeError(f"sem conexão ou demorou demais ({type(exc).__name__})") from None
         except ValueError as exc:
             raise ClaudeError(f"chave ou resposta em formato inválido ({type(exc).__name__})") from None

@@ -7,7 +7,7 @@ e o Jarvis passa a dar calls diferentes conforme o modo de voz.
 from __future__ import annotations
 
 from .ddragon import DataDragonClient
-from .facts import situation
+from .facts import Sightings, situation
 from . import macro_guide
 from .live_api import GameSnapshot
 from .mid_knowledge import analyze_matchup_and_threats
@@ -18,6 +18,9 @@ FATOS ANTES DE TUDO:
 exato e o mais recente vale; ignore estados anteriores da conversa. Releia-o antes de falar: não troque quem morreu.
 - Se o jogador está morto, só diga o que comprar e o que fazer quando ele nascer.
 - Não mande defender base, inibidor ou torre que o bloco mostra de pé e sem ameaça.
+- Se OS INIMIGOS ESTÃO ATACANDO a base ou o Nexus, só existe um assunto: defender. Não fale de Barão, dragão ou side.
+- Antes de mandar o jogador a um lugar, veja no minimapa quem está lá. Nunca mande para onde há inimigos juntos.
+- Os feitiços listados são os escolhidos; a recarga deles é desconhecida. Nunca diga que Flash ou Teleporte está pronto.
 - Toda call cita algo concreto desta partida. Conselho que serviria para qualquer jogo não deve ser dito.
 
 MEMÓRIA DA PARTIDA:
@@ -55,9 +58,10 @@ def build_match_context(
     match_memory: str = "",
     analysis: str = "",
     ddragon: DataDragonClient | None = None,
+    seen: Sightings | None = None,
 ) -> str:
     """Pacote completo de estado da partida que vai para qualquer um dos cérebros."""
-    parts = [situation(snap), f"ESTADO ATUAL DA PARTIDA:\n{snap.to_compact_context(objectives_text)}"]
+    parts = [situation(snap, seen), f"ESTADO ATUAL DA PARTIDA:\n{snap.to_compact_context(objectives_text)}"]
     if map_memory:
         parts.append(map_memory)
     intel = analyze_matchup_and_threats(snap, ddragon=ddragon)

@@ -12,15 +12,12 @@ import re
 from typing import TYPE_CHECKING
 
 from .ddragon import DataDragonClient
-from .facts import read_towers
+from .facts import Sightings, crowded, read_base, read_towers, siege
 from .live_api import GameSnapshot, PlayerInfo
-from .mid_knowledge import has_spell, suggest_next_buy
+from .mid_knowledge import suggest_next_buy
 
 if TYPE_CHECKING:
     from .triggers import ObjectiveWindow
-
-# champion -> (zona do minimapa, há quantos segundos foi visto)
-Sightings = dict[str, tuple[str, float]]
 
 TOP_SIDE = frozenset({"TOP_LANE", "RIO_SUPERIOR", "SELVA_TOP_ALIADA", "SELVA_TOP_INIMIGA"})
 BOT_SIDE = frozenset({"BOT_LANE", "RIO_INFERIOR", "SELVA_BOT_ALIADA", "SELVA_BOT_INIMIGA"})
@@ -76,11 +73,22 @@ def fallback_tower(snap: GameSnapshot) -> str:
     return read_towers(snap).front("MID", True)
 
 
-def after_fight(snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDragonClient | None = None) -> str:
-    """Luta acabou: o que os números permitem fazer agora."""
+def base_attacked(snap: GameSnapshot, under: str) -> str:
+    """Única call que importa quando eles estão dentro da base."""
+    if under == "nexus":
+        return "Estão no seu Nexus! Volta agora e limpa os minions."
+    return f"Eles entraram na sua base, {snap.allies_alive} contra {snap.enemies_alive}. Volta e defende com o time."
+
+
+def after_fight(
+    snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDragonClient | None = None, seen: Sightings | None = None
+) -> str:
+    """Luta acabou com o jogador vivo: o que os números permitem fazer agora."""
     allies, enemies = snap.allies_alive, snap.enemies_alive
     diff = allies - enemies
-    me_back = f"Você volta em {_secs(snap.me.respawn_timer)}" if snap.me.is_dead else ""
+    seen = seen or {}
+    if snap.me.is_dead:
+        return ""  # morto, quem fala é a análise feita depois da morte
 
     if diff >= 2:
         window = two_dead_window(snap.enemies)
@@ -88,9 +96,11 @@ def after_fight(snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDr
         head = f"{_NUMBERS.get(dead, dead)} deles mortos por {_secs(window)}." if dead > 1 else f"Vocês estão {allies} contra {enemies}."
         open_lane = read_towers(snap).open_lane(False)
         if window < 12.0:
-            plan = "Não dá tempo de objetivo: reseta e compra."
-        elif enemies == 0 and open_lane and window >= 20.0:
+            return ""
+        if read_base(snap, False).nexus_towers_down or (enemies == 0 and open_lane and window >= 20.0):
             plan = "Vai direto no Nexus, termina o jogo."
+        elif snap.hp_pct < 0.30:
+            plan = "Você está com pouca vida: dá base enquanto o time pega o mapa."
         elif "Dragão Ancião" in alive:
             plan = "Dragão Ancião agora."
         elif "Barão Nashor" in alive and window >= 20.0 and allies >= 3:
@@ -102,98 +112,56 @@ def after_fight(snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDr
         else:
             target = push_target(snap)
             plan = f"Leva a {target}." if target else "Entra na base com o time."
-        if snap.me.is_dead:
-            return f"{head} O time pode fazer isso sem você: {plan[0].lower() + plan[1:]} {me_back}."
         return f"{head} {plan}"
 
     if diff <= -2:
-        big = next((o for o in ("Dragão Ancião", "Barão Nashor", "Dragão") if o in alive), "")
+        head = f"{allies} contra {enemies}, não luta."
+        if siege(snap, seen):
+            return f"{head} Fica dentro da base limpando minion."
         tower = fallback_tower(snap)
-        hold = f"segura a wave na {tower}" if tower else "segura a base com o time"
-        if snap.me.is_dead:
-            cede = f" Eles devem ir n{article(big)}: não corre pra lá sozinho." if big else ""
-            return f"{me_back} com {_spend(snap, ddragon)}.{cede} Quando nascer, {hold}."
-        cede = f"Não contesta {article(big)}, " if big else "Não luta agora, "
-        return f"Vocês estão {allies} contra {enemies}. {cede}{hold}."
+        hold = f"Segura a wave na {tower}." if tower else ""
+        if not hold or crowded(hold, snap, seen):
+            return f"{head} Espera o time nascer dentro da base."
+        return f"{head} {hold}"
 
-    if snap.me.is_dead:
-        return ""  # a revisão da morte já cobre
     if snap.hp_pct < 0.40:
-        return f"Vocês estão {allies} contra {enemies} e você com {int(snap.hp_pct * 100)}% de vida. Dá base agora{soon}."
+        return f"Você está com {int(snap.hp_pct * 100)}% de vida. Dá base agora{soon}."
     if snap.my_gold >= 1300 and not snap.me.is_full_build:
-        return f"Luta parelha, {allies} contra {enemies}. Dá base com {_spend(snap, ddragon)}{soon}."
+        return f"Luta parelha. Dá base com {_spend(snap, ddragon)}{soon}."
     return ""
 
 
 def buff_taken(snap: GameSnapshot, name: str, is_ally: bool) -> str:
+    if snap.me.is_dead:
+        return ""
     if is_ally:
         target = push_target(snap)
         where = f"empurra com o time a {target}" if target else "entra na base com o time"
-        return f"{name} é de vocês. Reseta rápido, compra e {where}."
+        return f"{name} é de vocês. Dá base, compra e {where}."
     tower = fallback_tower(snap)
-    where = f"na {tower}" if tower else "dentro da base"
-    if snap.me.is_dead:
-        return f"Eles fizeram o {name}. Você volta em {_secs(snap.me.respawn_timer)}: vai limpar wave {where}, sem lutar no rio."
-    return f"Eles fizeram o {name}. Limpa wave {where} e não luta no rio."
+    return f"Eles fizeram o {name}. Limpa wave {f'na {tower}' if tower else 'dentro da base'} e não luta no rio."
 
 
-def death_review(
-    snap: GameSnapshot, killer: PlayerInfo | None, helpers: list[PlayerInfo], times: int, ddragon: DataDragonClient | None = None
+def objective_soon(
+    snap: GameSnapshot, window: "ObjectiveWindow", secs: float, note: str, ddragon: DataDragonClient | None = None
 ) -> str:
-    """O que matou, o que mudou por causa disso e o que fazer ao nascer."""
-    back = f"Você volta em {_secs(snap.me.respawn_timer)}"
-    item = closes_now(snap, ddragon)
-    buy = f" Compra {item}." if item else ""
-    if killer is None:
-        return f"{back}.{buy} Essa foi pra torre ou minions: deixa a wave entrar antes de trocar."
-    again = f"{times}ª morte pro {killer.champion}. " if times >= 2 else ""
-    if snap.phase != "early_lane":
-        who = f"{killer.champion} te pegou com {_names([h.champion for h in helpers[:2]])}. " if helpers else f"{killer.champion} te matou sozinho. "
-        lesson = "Não vai pra side sem saber onde eles estão." if helpers else "Não aceita ele no um contra um agora."
-        return f"{again or who}{back}.{buy} {lesson}"
-
-    jungler = snap.enemy_jungler
-    ganked = jungler is not None and (killer is jungler or jungler in helpers)
-    if ganked:
-        return f"{again}Foi gank do {jungler.champion}. {back}.{buy} Ward no rio antes de empurrar a wave de novo."
-    if helpers:
-        return f"{again}{killer.champion} teve ajuda de {_names([h.champion for h in helpers[:2]])}. {back}.{buy} Ward no rio antes de empurrar."
-    lead = killer.level - snap.me.level
-    if lead > 0:
-        gap = f"Ele está {lead} {'nível' if lead == 1 else 'níveis'} na sua frente"
-        return f"{again}{back}.{buy} {gap}: pega experiência perto da torre e não troca até igualar."
-    if killer.item_gold_total - snap.me.item_gold_total >= 400:
-        return f"{again}{back}.{buy} {killer.champion} tem mais item que você: só farma até igualar."
-    if times >= 2:
-        friend = f" sem o {snap.ally_jungler.champion} por perto" if snap.ally_jungler is not None else " sozinho"
-        return f"{again}{back}.{buy} Para de aceitar troca com ele{friend}."
-    if has_spell(killer, "ignite", "incendiar"):
-        return f"{again}{back}.{buy} {killer.champion} tem Incendiar: não troca abaixo de metade da vida."
-    return f"{again}{back}.{buy} Nível e item estão parelhos com {killer.champion}: troca só com a sua wave maior."
-
-
-def objective_soon(snap: GameSnapshot, window: "ObjectiveWindow", secs: float, note: str, ddragon: DataDragonClient | None = None) -> str:
     label, side = window.label, objective_side(window.label)
     verb = "nascem" if label.startswith("Larvas") else "nasce"
     head = f"{label} {verb} em {_secs(secs)}{note}."
-    if snap.me.is_dead:
-        back = snap.me.respawn_timer
-        if back + 25.0 <= secs:
-            return f"{head} Você nasce em {_secs(back)}, dá tempo: compra e vai pro rio de {side}."
-        return f"{head} Você só nasce em {_secs(back)}: não vai chegar primeiro, avisa o time pra não começar sem você."
     if snap.phase == "early_lane":
         if snap.my_gold >= 900 and secs >= 55.0:
             return f"{head} Empurra essa wave, dá base com {_spend(snap, ddragon)} e volta pelo rio de {side}."
-        return f"{head} Empurra a wave do mid agora e desce primeiro pro rio de {side}." if side == "baixo" else (
-            f"{head} Empurra a wave do mid agora e sobe primeiro pro rio de cima."
-        )
+        return f"{head} Empurra a wave do mid antes de {'descer' if side == 'baixo' else 'subir'}."
     late_allies = sum(1 for p in snap.allies if p.is_dead and p.respawn_timer > secs - 10.0)
     late_enemies = sum(1 for p in snap.enemies if p.is_dead and p.respawn_timer > secs - 10.0)
     if late_allies - late_enemies >= 2:
         return f"{head} {_NUMBERS.get(late_allies, late_allies)} dos seus não nascem a tempo: não começa essa luta."
     if snap.my_gold >= 1300 and secs >= 55.0 and not snap.me.is_full_build:
-        return f"{head} Dá base já com {_spend(snap, ddragon)} e chega antes deles no rio de {side}."
-    return f"{head} Limpa a wave do mid e chega com o time no rio de {side}, com ward."
+        return f"{head} Dá base já com {_spend(snap, ddragon)}."
+    partner = snap.ally_jungler
+    if partner is None or partner.is_dead or partner.is_me:
+        return ""
+    return f"{head} Só entra no rio junto com {partner.champion}."
 
 
 def first_gank(snap: GameSnapshot, seen: Sightings) -> str:
@@ -206,18 +174,7 @@ def first_gank(snap: GameSnapshot, seen: Sightings) -> str:
 
 
 def enemy_level6(snap: GameSnapshot, opp: PlayerInfo) -> str:
-    return f"{opp.champion} pegou nível {opp.level} e você é {snap.me.level}. Fica fora do alcance dele até igualar."
-
-
-def side_swap(snap: GameSnapshot, own_tower: bool, next_objective: str) -> str:
-    side = objective_side(next_objective) if next_objective else ""
-    whose = "A sua torre do bot caiu" if own_tower else "Torre do bot deles caiu"
-    if not side:
-        return f"{whose}. Deixa o mid pro atirador e pega uma side."
-    near, far = ("bot", "top") if side == "baixo" else ("top", "bot")
-    if has_spell(snap.me, "teleport", "teleporte"):
-        return f"{whose}. Deixa o mid pro atirador e vai pro {far}: você tem Teleporte pr{article(next_objective)}."
-    return f"{whose}. Deixa o mid pro atirador e vai pro {near}, perto d{article(next_objective)}."
+    return f"{opp.champion} pegou nível {opp.level} e você é {snap.me.level}. Fica longe até igualar."
 
 
 def item_spike(snap: GameSnapshot, champion: str, item: str) -> str:
@@ -225,10 +182,9 @@ def item_spike(snap: GameSnapshot, champion: str, item: str) -> str:
     if enemy is None or enemy.is_dead and snap.me.is_dead:
         return ""
     behind = len(enemy.completed_items) - len(snap.me.completed_items)
-    if behind >= 1:
-        gap = "um item" if behind == 1 else f"{behind} itens"
-        return f"{champion} fechou {item} e está {gap} na sua frente. Não aceita um contra um até fechar o seu."
-    return f"{champion} fechou {item}. Vocês estão iguais em item agora."
+    if behind < 1:
+        return ""  # item igual não muda nada que o jogador vá fazer
+    return f"{champion} fechou {item}, {'um item' if behind == 1 else f'{behind} itens'} na sua frente. Evita o um contra um."
 
 
 def gold(snap: GameSnapshot, cannon_in_s: float | None, ddragon: DataDragonClient | None = None) -> str:

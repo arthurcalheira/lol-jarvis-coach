@@ -16,6 +16,10 @@ LANES = ("TOP", "MID", "BOT")
 LANE_OF_PT = {"TOP": "do top", "MID": "do mid", "BOT": "do bot"}
 _TIER_PT = ("primeira torre", "segunda torre", "torre do inibidor")
 INHIB_RESPAWN_S = 300.0
+NEXUS_TOWER_RESPAWN_S = 180.0
+
+# champion -> (zona do minimapa, há quantos segundos foi visto)
+Sightings = dict[str, tuple[str, float]]
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,56 @@ class Towers:
         return "; ".join(parts)
 
 
+# Torres do Nexus: `Turret_TOrder_L1_P4_...` / `_P5_` no formato atual e `Turret_T1_C_01_A` / `_02_` no antigo.
+_NEXUS_TOWER = re.compile(r"TURRET_(T(ORDER|CHAOS)_L1_P[45]|T[12]_C_0[12])(_|$)")
+_INHIB_TOWER = re.compile(r"TURRET_(T(ORDER|CHAOS)_L[0-2]_P1|T[12]_(C_0[367]|[LR]_01))(_|$)")
+
+
+@dataclass(frozen=True)
+class Base:
+    """O que já caiu dentro de uma base e há quanto tempo foi a última queda."""
+
+    inhibs_down: tuple[str, ...] = ()
+    nexus_towers_down: int = 0
+    last_loss_age_s: float = 9999.0
+
+
+def read_base(snap: GameSnapshot, is_ally: bool) -> Base:
+    now = snap.game_time_s
+    inhibs: dict[str, float] = {}
+    nexus = 0
+    last = -9999.0
+    for ev in snap.events:
+        if ev.name not in {"InhibKilled", "TurretKilled"}:
+            continue
+        raw = str(ev.extra.get(ev.name, "")).upper()
+        team, lane = parse_structure_name(raw.replace("INHIB_", "TURRET_", 1))
+        if not team or (team == snap.me.team) != is_ally:
+            continue
+        if ev.name == "InhibKilled":
+            inhibs[lane] = ev.time_s
+        elif _NEXUS_TOWER.match(raw):
+            nexus += now - ev.time_s < NEXUS_TOWER_RESPAWN_S
+        elif not _INHIB_TOWER.match(raw):
+            continue
+        last = max(last, ev.time_s)
+    down = tuple(lane for lane in LANES if lane in inhibs and now - inhibs[lane] < INHIB_RESPAWN_S)
+    return Base(down, nexus, now - last)
+
+
+def siege(snap: GameSnapshot, seen: Sightings | None = None) -> str:
+    """A base do jogador está sendo atacada AGORA? "nexus" (o jogo pode acabar), "base" ou "" (não)."""
+    if not snap.is_summoners_rift or snap.enemies_alive == 0:
+        return ""
+    base = read_base(snap, True)
+    inside = sum(zone == "BASE_ALIADA" and age <= 5.0 for zone, age in (seen or {}).values())
+    if base.nexus_towers_down and (base.last_loss_age_s <= 45.0 or inside):
+        return "nexus"
+    if base.last_loss_age_s <= 20.0 or (inside >= 2 and read_towers(snap).base_exposed(True)):
+        return "base"
+    return ""
+
+
 def read_towers(snap: GameSnapshot) -> Towers:
     ally = dict.fromkeys(LANES, 0)
     enemy = dict.fromkeys(LANES, 0)
@@ -71,8 +125,8 @@ def read_towers(snap: GameSnapshot) -> Towers:
         if raw in seen:
             continue
         seen.add(raw)
-        if re.match(r"TURRET_T[12]_C_0[12]\b", raw.replace("_A", "")):
-            continue  # torres do Nexus: não são de rota nenhuma
+        if _NEXUS_TOWER.match(raw):
+            continue  # não são de rota nenhuma
         team, lane = parse_structure_name(raw)
         if not team or lane not in LANES:
             unknown += 1
@@ -87,10 +141,14 @@ def _dead_list(players: tuple[PlayerInfo, ...]) -> str:
     return ", ".join(dead) if dead else "nenhum"
 
 
-def situation(snap: GameSnapshot) -> str:
+def situation(snap: GameSnapshot, seen: Sightings | None = None) -> str:
     """Bloco curto que abre todo prompt: o que é verdade AGORA e o que por isso não faz sentido dizer."""
     me = snap.me
+    under = siege(snap, seen)
     lines = [f"SITUAÇÃO AGORA ({snap.clock}) — fatos exatos; ignore qualquer estado anterior a este:"]
+    if under:
+        what = "O SEU NEXUS: o jogo pode acabar em segundos" if under == "nexus" else "A SUA BASE"
+        lines.append(f"- OS INIMIGOS ESTÃO ATACANDO {what}. Nada mais importa: não fale de objetivo, side, compra ou rotação.")
     if me.is_dead:
         lines.append(
             f"- O JOGADOR ({me.champion}) ESTÁ MORTO e volta em {int(me.respawn_timer)}s. Fale só do que comprar e do que "
@@ -104,9 +162,22 @@ def situation(snap: GameSnapshot) -> str:
         towers = read_towers(snap)
         lines.append(f"- Torres do SEU time: {towers.describe(True)}.")
         lines.append(f"- Torres INIMIGAS: {towers.describe(False)}.")
+        for is_ally, whose in ((True, "SEU time"), (False, "time INIMIGO")):
+            base = read_base(snap, is_ally)
+            if base.inhibs_down or base.nexus_towers_down:
+                lost = [f"inibidor do {lane}" for lane in base.inhibs_down]
+                if base.nexus_towers_down:
+                    lost.append(f"{base.nexus_towers_down} torre(s) do Nexus")
+                lines.append(f"- Base do {whose} sem: {', '.join(lost)}.")
+        if has_teleport(me):
+            lines.append("- O Teleporte foi escolhido, mas NÃO dá para saber se está pronto: nunca diga que ele está.")
         if not towers.base_exposed(True):
             lines.append("- A base do seu time NÃO está exposta: não fale em defender base, inibidor ou Nexus.")
     return "\n".join(lines)
+
+
+def has_teleport(player: PlayerInfo) -> bool:
+    return "telep" in " ".join(player.spells).lower()
 
 
 def _plain(text: str) -> str:
@@ -123,11 +194,18 @@ _DEFEND_BASE = re.compile(r"\b(defend|segur|proteg)\w*\b.{0,30}\b(base|inibidor(
 _DEAD_AFTER = r".{0,12}\b(esta morto|esta morta|morto|morta|renasc\w*|nascer|respawn\w*)\b"
 
 
-def contradiction(text: str, snap: GameSnapshot) -> str:
+def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) -> str:
     """Motivo pelo qual a frase é impossível no estado atual, ou "" se ela não contradiz nada."""
     plain = _plain(text)
     if snap.me.is_dead and _ACT_NOW.search(plain) and not _AFTER_RESPAWN.search(plain):
         return "o jogador está morto"
+    under = siege(snap, seen)
+    if under and _FAR_FROM_BASE.search(plain) and not _HOME.search(plain):
+        return "os inimigos estão dentro da base"
+    if under == "nexus" and _FAR_OBJECTIVE.search(plain):
+        return "o Nexus está sendo atacado"
+    if _TELEPORT_READY.search(plain):
+        return "não dá para saber se o Teleporte está pronto"
     if snap.is_summoners_rift and _DEFEND_BASE.search(plain):
         towers = read_towers(snap)
         if not towers.base_exposed(True) and not towers.unknown:
@@ -144,6 +222,54 @@ def contradiction(text: str, snap: GameSnapshot) -> str:
     return ""
 
 
+_FAR_OBJECTIVE = re.compile(r"\b(barao|dragao|anciao|arauto|larvas?)\b")
+_FAR_FROM_BASE = re.compile(r"\b(barao|dragao|anciao|arauto|larvas?|rio|side|top|bot|selva)\b")
+_HOME = re.compile(r"\b(nexus|base|inibidor(es)?)\b")
+_TELEPORT_READY = re.compile(r"\b((tem|com|usa|guarda|guardando|guardado|seu) (o )?(flash e )?(teleporte|tp)|(teleporte|tp) (pront|guardad|dispon))")
+
+_PLACES: tuple[tuple[str, frozenset[str], str], ...] = (
+    (r"rio de cima|barao|arauto|larvas?", frozenset({"RIO_SUPERIOR"}), "no rio de cima"),
+    (r"rio de baixo|dragao|anciao", frozenset({"RIO_INFERIOR"}), "no rio de baixo"),
+    (r"mid", frozenset({"MID_LANE"}), "no mid"),
+    (r"top", frozenset({"TOP_LANE"}), "no top"),
+    (r"bot", frozenset({"BOT_LANE"}), "no bot"),
+)
+_GO = (
+    r"(?:vai|va|sobe|desce|corre|volta|entra|limpa|empurra|puxa|pressiona|bate|leva|pega|segura|faz|forca|comeca|"
+    r"nasce(?:r|ndo)?)"
+)
+
+
+def crowded(text: str, snap: GameSnapshot, seen: Sightings) -> str:
+    """A frase manda o jogador para um lugar onde os inimigos acabaram de ser vistos? Diz quem está lá."""
+    plain = _plain(text)
+    if re.search(r"\b(com o time|junto|juntos|todo mundo|chama)\b", plain) and snap.allies_alive >= snap.enemies_alive:
+        return ""
+    for pattern, zones, where in _PLACES:
+        going = re.search(rf"(.{{0,18}})\b{_GO}\b(?: \w+){{0,7}}? (?:{pattern})\b", plain)
+        if going is None or re.search(r"\b(nao|nem|sem|evita)\b", going.group(1)):
+            continue
+        there = [c for c, (zone, age) in seen.items() if zone in zones and age <= 12.0]
+        opponent = snap.lane_opponent.champion if snap.lane_opponent is not None else ""
+        if snap.phase == "early_lane":
+            there = [c for c in there if c != opponent or where != "no mid"]  # o oponente está sempre lá
+        if len(there) >= 2 or (len(there) == 1 and where in {"no top", "no bot"} and _beats_me(there[0], snap)):
+            return f"{' e '.join(there[:3])} {'estão' if len(there) > 1 else 'está'} {where}"
+    return ""
+
+
+def _beats_me(champion: str, snap: GameSnapshot) -> bool:
+    """Já matou o jogador nesta partida ou tem bem mais item."""
+    enemy = next((e for e in snap.enemies if e.champion == champion), None)
+    if enemy is None:
+        return False
+    killed_me = any(
+        ev.name == "ChampionKill" and snap.player_by_name(ev.killer) is enemy and snap.player_by_name(ev.victim) is snap.me
+        for ev in snap.events
+    )
+    return killed_me or enemy.item_gold_total - snap.me.item_gold_total >= 1000
+
+
 _GENERIC = re.compile(
     r"\b((tenha|tome|muito) cuidado|fi(que|ca) atento|jog(a|ue) (seguro|safe|com calma)|mant(em|enha) (a calma|o foco)|"
     r"farm(a|e) (bem|com seguranca)|foc(a|o|ar|ue) (no|em) farm\w*|continu(a|e) assim|controle de wave)\b"
@@ -154,3 +280,18 @@ def is_generic(text: str) -> bool:
     """Conselho que serviria para qualquer partida: não vale interromper o jogador por isso."""
     plain = _plain(text)
     return bool(_GENERIC.search(plain)) or len(plain.split()) < 3
+
+
+def _words(text: str) -> set[str]:
+    clean = re.sub(r"[^a-zà-ú0-9\s]", " ", text.lower())
+    return {w for w in clean.split() if len(w) >= 3}
+
+
+def is_repetitive(candidate: str, recent_lines: list[str], threshold: float = 0.68) -> bool:
+    """A frase é praticamente uma das anteriores?"""
+    words = _words(candidate)
+    if not words:
+        return True
+    return any(
+        len(words & prev) / float(max(len(words), len(prev))) >= threshold for prev in map(_words, recent_lines) if prev
+    )

@@ -91,7 +91,7 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         t2 = engine.evaluate(s2)
         assert t2 is not None
         self.assertEqual(t2.kind, "OBJECTIVE_SOON")
-        self.assertIn("rio de baixo", t2.line)
+        self.assertIn("Dragão nasce em 55 segundos", t2.line)
         self.assertFalse(t2.needs_vision)  # frase pronta: não espera foto nem IA
         engine.mark_spoken(245.0)
 
@@ -116,15 +116,13 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         self.assertEqual(t_gold.kind, "HIGH_GOLD_RECALL")
         engine.mark_spoken(400.0)
 
-        # 7. Morte com respawn >= 8s dispara DEATH_REVIEW
-        s5 = parse_allgamedata(_build_payload(430.0, 7, 900, 0, 950, 60, (1, 1, 0), my_dead=True, respawn=16.0,
+        # 7. Morto: nenhuma frase pronta. Só fala a análise feita depois da morte (test_vision_of_game).
+        dead = parse_allgamedata(_build_payload(
+            430.0, 9, 400, 0, 1000, 60, (1, 2, 0), my_dead=True, respawn=16.0,
             events=[{"EventID": 3, "EventName": "ChampionKill", "EventTime": 429.0, "KillerName": "InimigoMid", "VictimName": "Arthur", "Assisters": []}]))
-        assert s5 is not None
-        t5 = engine.evaluate(s5)
-        assert t5 is not None
-        self.assertEqual(t5.kind, "DEATH_REVIEW")
+        self.assertIsNone(engine.evaluate(dead))
 
-    def test_enemy_level6_danger_and_bot_turret_side_swap(self) -> None:
+    def test_enemy_level6_danger(self) -> None:
         engine = TriggerEngine(self._cfg())
         payload = _build_payload(320.0, 5, 700, 750, 850, 44, (0, 0, 0))
         payload["allPlayers"][2]["level"] = 6  # Yasuo pegou nível 6 antes da Ahri nv5!
@@ -135,17 +133,6 @@ class TestObjectivesAndTriggers(unittest.TestCase):
         self.assertEqual(t6.kind, "ENEMY_LEVEL6_DANGER")
         self.assertIn("Yasuo", t6.line)
         engine.mark_spoken(320.0)
-
-        # Queda da 1ª torre do Bot dispara BOT_TURRET_SIDE_SWAP
-        events = [
-            {"EventID": 10, "EventName": "TurretKilled", "EventTime": 680.0, "TurretKilled": "Turret_T2_L0_P3_A"}
-        ]
-        snap_swap = parse_allgamedata(_build_payload(690.0, 10, 700, 900, 1100, 95, (2, 1, 1), events=events))
-        assert snap_swap is not None
-        ts = engine.evaluate(snap_swap)
-        assert ts is not None
-        self.assertEqual(ts.kind, "BOT_TURRET_SIDE_SWAP")
-        self.assertIn("Teleporte", ts.line)
 
     def test_fountain_purchase_guard_pauses_wave_check(self) -> None:
         engine = TriggerEngine(self._cfg())

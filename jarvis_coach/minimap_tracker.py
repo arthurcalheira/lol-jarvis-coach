@@ -626,7 +626,7 @@ class MinimapTracker:
             if opponent is not None and opponent.is_dead:
                 message = f"{det.champion} {where} e {opponent.champion} morto. Mid livre, empurra a wave."
             else:
-                message = f"{det.champion} {where} agora. Longe de você por enquanto."
+                message = f"{det.champion} {where} agora: {opponent.champion if opponent else 'seu oponente'} está sem ajuda dele."
         else:
             message = f"{det.champion} {where}. Cuidado com esse lado."
         self._last_alert_t = now_s
