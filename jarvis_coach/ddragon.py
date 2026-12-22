@@ -62,6 +62,12 @@ SPECIAL_NAME_TO_KEY: dict[str, str] = {
 }
 
 
+def normalize_item_name(name: str) -> str:
+    folded = unicodedata.normalize("NFKD", name.lower())
+    letters = "".join(c for c in folded if not unicodedata.combining(c)).replace("'", "").replace("’", "")
+    return re.sub(r"[^a-z0-9]+", " ", letters).strip()
+
+
 def normalize_champ_slug(name: str) -> str:
     """Normaliza nome de campeão removendo acentos, espaços e pontuação (suporta PT-BR e EN)."""
     raw = (name or "").strip()
@@ -359,6 +365,26 @@ class DataDragonClient:
 
     def get_item_meta(self, item_id: int) -> DDragonItemMeta | None:
         return self._items_by_id.get(item_id)
+
+    def _shop_names(self) -> dict[str, int]:
+        """Nome (do cliente e em português) -> id, só do que está à venda no Summoner's Rift."""
+        names: dict[str, int] = {}
+        for iid, meta in list(self._items_by_id.items()):
+            if meta.on_sr and meta.purchasable:
+                for name in (meta.name, self._item_names_pt.get(iid, "")):
+                    if name:
+                        names.setdefault(normalize_item_name(name), iid)
+        return names
+
+    def find_item(self, name: str) -> int:
+        """Id do item com esse nome exato, em português ou na língua do cliente (0 se não existe no patch)."""
+        return self._shop_names().get(normalize_item_name(name), 0)
+
+    def find_item_in(self, text: str) -> int:
+        """Id do item citado numa frase (o nome mais longo que aparecer)."""
+        words = f" {normalize_item_name(text)} "
+        found = [name for name in self._shop_names() if len(name) >= 6 and f" {name} " in words]
+        return self._shop_names()[max(found, key=len)] if found else 0
 
     def item_cost(self, item_id: int) -> tuple[int, bool, str] | None:
         """(custo total, é bota?, nome em português) se o catálogo já estiver em memória; nunca acessa a rede."""

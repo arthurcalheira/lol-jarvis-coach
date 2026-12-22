@@ -204,7 +204,8 @@ def has_teleport(player: PlayerInfo) -> bool:
     return "telep" in " ".join(player.spells).lower()
 
 
-def _plain(text: str) -> str:
+def plain_text(text: str) -> str:
+    """Minúsculas, sem acento nem pontuação: a forma em que as frases são comparadas."""
     folded = unicodedata.normalize("NFKD", text.lower())
     return re.sub(r"[^a-z0-9]+", " ", "".join(c for c in folded if not unicodedata.combining(c))).strip()
 
@@ -220,7 +221,7 @@ _DEAD_AFTER = r".{0,12}\b(esta morto|esta morta|morto|morta|renasc\w*|(?<!ao )na
 
 def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) -> str:
     """Motivo pelo qual a frase é impossível no estado atual, ou "" se ela não contradiz nada."""
-    plain = _plain(text)
+    plain = plain_text(text)
     if snap.me.is_dead and _ACT_NOW.search(plain) and not _AFTER_RESPAWN.search(plain):
         return "o jogador está morto"
     under = siege(snap, seen)
@@ -240,7 +241,7 @@ def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) 
     for player in snap.enemies:
         if player.is_dead:
             continue
-        name = re.escape(_plain(player.champion))
+        name = re.escape(plain_text(player.champion))
         if not name:
             continue
         waiting = rf"\b(renascer|nascer|respawn|morte)( d[oae])? {name}\b"
@@ -270,8 +271,8 @@ def _tells_to_buy_owned(plain: str, snap: GameSnapshot) -> str:
     # A frase pode vir em português e o cliente estar em inglês: compara com os dois nomes.
     translated = {it.name: it.name_pt for it in snap.me.items if it.name_pt}
     for item in finished_items(snap):
-        full = _plain(item)
-        names = [full, _plain(translated.get(item, ""))]
+        full = plain_text(item)
+        names = [full, plain_text(translated.get(item, ""))]
         tail = full.split()[-2:]  # "Rei Destruído" para "Espada do Rei Destruído"
         if len(tail) == 2 and tail[0] not in {"de", "da", "do", "das", "dos"}:
             names.append(" ".join(tail))
@@ -300,7 +301,7 @@ _GO = (
 
 def crowded(text: str, snap: GameSnapshot, seen: Sightings) -> str:
     """A frase manda o jogador para um lugar onde os inimigos acabaram de ser vistos? Diz quem está lá."""
-    plain = _plain(text)
+    plain = plain_text(text)
     if re.search(r"\b(com o time|junto|juntos|todo mundo|chama)\b", plain) and snap.allies_alive >= snap.enemies_alive:
         return ""
     for pattern, zones, where in _PLACES:
@@ -336,7 +337,7 @@ _GENERIC = re.compile(
 
 def is_generic(text: str) -> bool:
     """Conselho que serviria para qualquer partida: não vale interromper o jogador por isso."""
-    plain = _plain(text)
+    plain = plain_text(text)
     return bool(_GENERIC.search(plain)) or len(plain.split()) < 3
 
 

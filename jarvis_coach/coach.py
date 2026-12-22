@@ -34,7 +34,7 @@ from .match_log import MatchLog
 from .match_memory import MatchMemory
 from .mid_knowledge import analyze_draft_for_pool
 from .minimap_calibration import MIN_CALIBRATION_SCORE, MinimapCalibrator
-from .minimap_tracker import ZONE_AT_PT, MinimapAlert, MinimapDetection, MinimapTracker
+from .minimap_tracker import ZONE_AT_PT, MapFight, MinimapAlert, MinimapDetection, MinimapTracker
 from .prompts import build_match_context
 from .screen import ScreenCapture, ScreenCapturer
 from .team_read import TeamReader
@@ -52,6 +52,8 @@ GLANCE_TRIGGERS = frozenset(
 )
 
 
+# Estas também esperam a calma, mas não gastam uma olhada na tela.
+CALM_TRIGGERS = GLANCE_TRIGGERS | {"ITEM_READY", "NEXT_ITEM", "HABIT", "ENEMY_ITEM_SPIKE"}
 CALIBRATE_FROM_S = 3.0
 CALIBRATION_TRIES = 60  # 12 no primeiro minuto, depois uma a cada 30s
 
@@ -103,7 +105,8 @@ class JarvisCoach:
         self.match_log = MatchLog(
             config.logs_dir, enabled=config.match_log, secrets=(config.gemini_api_key, config.claude_api_key)
         )
-        self.triggers.ddragon = self.ddragon
+        self.triggers.build.ddragon = self.ddragon
+        self.triggers.map_fight = self._map_fight
         self.triggers.sightings = lambda: self.minimap_tracker.sightings(self._game_now())
 
         self._stop_event = threading.Event()
@@ -197,6 +200,7 @@ class JarvisCoach:
             return ""
         parts = [self.team_reader.render(snap, self.match_memory.kills())]
         parts.append(self.triggers.strategist.context(snap.game_time_s))
+        parts.append(self.triggers.build.context(snap))
         return "\n".join(p for p in parts if p)
 
     def _live_context_seed(self) -> str:
@@ -261,7 +265,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.6 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.7 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -340,6 +344,15 @@ class JarvisCoach:
         if text:
             self._log("VOCÊ", text)
             self.match_memory.note_player(self._clock(), text)
+
+            snap = self._last_snapshot
+            chosen = self.triggers.build.hear_player(text, snap) if self._in_match and snap is not None else ""
+            if chosen:
+                self._log("ITEM", f"Alvo escolhido por você: {chosen}")
+
+    def _map_fight(self) -> MapFight | None:
+        snap = self._last_snapshot
+        return self.minimap_tracker.fight(self._game_now(), snap.me.team) if snap is not None else None
 
     def _clock(self) -> str:
         return self._last_snapshot.clock if self._last_snapshot else "lobby"
@@ -634,7 +647,7 @@ class JarvisCoach:
                 "ESTADO",
                 f"{snap.phase} | ouro {int(snap.my_gold)} | {situation(snap, self.triggers.sightings())} | "
                 f"{self.triggers.objectives.summary_text(snap.game_time_s)} | "
-                f"{self.minimap_tracker.format_map_memory(self._game_now())}".replace("\n", " "),
+                f"{self.minimap_tracker.format_map_memory(self._game_now())} | {self.triggers.build.context(snap)}".replace("\n", " "),
             )
 
     # ------------------------------------------------------------------
@@ -666,15 +679,20 @@ class JarvisCoach:
             calls_text = " || ".join(f"{c.when}: {c.text}" for c in plan.calls) or "nenhuma call"
             self._log("ESTRATEGISTA", f"{snap.clock} | Análise pronta em {time.monotonic() - started:.0f}s.")
             self.match_log.write("PLANO", f"{plan.reading} | {plan.plan} | {calls_text}")
+            latest = self._last_snapshot or snap
+            if plan.item and self.triggers.build.propose(plan.item, plan.item_reason, latest):
+                self.match_log.write("ITEM", f"Alvo: {self.triggers.build.target} ({plan.item_reason})")
+            elif plan.item:
+                self.match_log.write("ITEM", f"Sugestão recusada: {plan.item} (alvo: {self.triggers.build.target or 'nenhum'})")
 
     def _fresh_facts(self, snap: GameSnapshot) -> str:
         """Só o que é verdade neste segundo: quem vive, bases, e onde cada inimigo foi visto."""
         where = self.minimap_tracker.format_map_memory(self._game_now(), max_age_s=40.0)
         owned = finished_items(snap)
         items = f"ITENS PRONTOS QUE O JOGADOR JÁ TEM (nunca recomende de novo): {', '.join(owned)}." if owned else ""
-        return "\n".join(
-            p for p in ("[Telemetria silenciosa — não responda]", situation(snap, self.triggers.sightings()), items, where) if p
-        )
+        head = "[Telemetria silenciosa — não responda]"
+        parts = (head, situation(snap, self.triggers.sightings()), items, self.triggers.build.context(snap), where)
+        return "\n".join(p for p in parts if p)
 
     def _sync_live_context(self, snap: GameSnapshot) -> None:
         """Conta para a sessão Live o que mudou, em silêncio e só quando ninguém está falando.
@@ -924,7 +942,7 @@ class JarvisCoach:
         if not self._in_match or latest is None or self._is_jarvis_speaking:
             return False
         # As frases que saem sem olhar a tela são ditas no instante da decisão, e o motor já pesou o combate.
-        if not trigger.line or trigger.kind in GLANCE_TRIGGERS:
+        if not trigger.line or trigger.kind in CALM_TRIGGERS:
             if self.triggers.combat.in_combat(self._game_now()) or self._in_the_crowd(latest):
                 return False
         if latest.me.is_dead != snap.me.is_dead:

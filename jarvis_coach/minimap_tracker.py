@@ -376,6 +376,19 @@ class MapView:
     enemies_near_me: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class MapFight:
+    """Teamfight que o minimapa mostra: dois ou mais de cada lado juntos."""
+
+    zone: str
+    allies: tuple[str, ...]  # inclui o jogador se ele estiver nela
+    enemies: tuple[str, ...]
+    player_in: bool
+    distance: float  # do jogador até a luta, em fração do mapa (9 = posição dele desconhecida)
+
+
+FIGHT_RADIUS = 0.13  # ~1900 unidades
+FIGHT_MIN_PLAYERS = 5  # 2 contra 2 é rota do bot, não teamfight
 ALLY_EVERY_S = 1.4  # aliados não precisam do ritmo cheio: só o inimigo gera alerta de gank
 NEAR_ME = 0.11  # ~1600 unidades: distância de luta ou de chegar em 2 a 3 segundos
 VIEW_MAX_AGE_S = 4.0
@@ -412,9 +425,10 @@ class MinimapTracker:
         self._ally_templates = {}
         self._ally_pos: dict[str, tuple[float, float, str, float]] = {}  # campeão -> (nx, ny, zona, t)
         self._enemy_pos: dict[str, tuple[float, float, float]] = {}
-        self._unnamed: list[str] = []
+        self._unnamed: list[tuple[float, float, str]] = []  # (nx, ny, zona)
         self._last_ally_t = -999.0
         self._me = ""
+        self._team = "ORDER"
         self._camera: tuple[float, float] | None = None  # centro do que o jogador está vendo
         self._tracks: dict[str, _Track] = {}
         self._last_seen: dict[str, tuple[str, float]] = {}  # champ -> (zone, t)
@@ -479,7 +493,9 @@ class MinimapTracker:
             ring = rings[idx]
             self._ally_pos[champ] = (ring.nx, ring.ny, classify_sr_zone(ring.nx, ring.ny, snap.me.team), now_s)
         self._unnamed = [
-            classify_sr_zone(ring.nx, ring.ny, snap.me.team) for i, ring in enumerate(rings) if i not in found.values()
+            (ring.nx, ring.ny, classify_sr_zone(ring.nx, ring.ny, snap.me.team))
+            for i, ring in enumerate(rings)
+            if i not in found.values()
         ]
 
     def _camera_distance(self, ring: RingCandidate) -> float:
@@ -507,7 +523,7 @@ class MinimapTracker:
     def view(self, now_s: float) -> MapView:
         allies = {c: (zone, now_s - t) for c, (_, _, zone, t) in list(self._ally_pos.items()) if now_s - t <= VIEW_MAX_AGE_S}
         allies.pop(self._me, None)
-        unnamed = tuple(self._unnamed) if now_s - self._last_ally_t <= VIEW_MAX_AGE_S else ()
+        unnamed = tuple(zone for _, _, zone in self._unnamed) if now_s - self._last_ally_t <= VIEW_MAX_AGE_S else ()
         me = self._ally_pos.get(self._me)
         if me is None or now_s - me[3] > VIEW_MAX_AGE_S:
             return MapView(allies=allies, unnamed_allies=unnamed)
@@ -517,6 +533,33 @@ class MinimapTracker:
             if now_s - t <= VIEW_MAX_AGE_S and math.hypot(x - me[0], y - me[1]) <= NEAR_ME
         )
         return MapView(my_zone=me[2], allies=allies, unnamed_allies=unnamed, enemies_near_me=near)
+
+    def fight(self, now_s: float, my_team: str) -> MapFight | None:
+        """Maior aglomeração com pelo menos dois de cada lado, só com quem está visível agora."""
+        enemies = [(c, x, y) for c, (x, y, t) in list(self._enemy_pos.items()) if now_s - t <= 2.5]
+        if len(enemies) < 2:
+            return None
+        allies = [(c, x, y) for c, (x, y, _, t) in list(self._ally_pos.items()) if now_s - t <= 3.0]
+        if now_s - self._last_ally_t <= 3.0:
+            allies += [("aliado", x, y) for x, y, _ in list(self._unnamed)]
+        best: MapFight | None = None
+        me = next(((x, y) for c, x, y in allies if c == self._me), None)
+        for _, sx, sy in enemies:
+            foes = [e for e in enemies if math.hypot(e[1] - sx, e[2] - sy) <= FIGHT_RADIUS]
+            cx, cy = sum(e[1] for e in foes) / len(foes), sum(e[2] for e in foes) / len(foes)
+            friends = [a for a in allies if math.hypot(a[1] - cx, a[2] - cy) <= FIGHT_RADIUS]
+            total = len(foes) + len(friends)
+            if len(foes) < 2 or len(friends) < 2 or total < FIGHT_MIN_PLAYERS:
+                continue
+            if best is None or total > len(best.allies) + len(best.enemies):
+                best = MapFight(
+                    zone=classify_sr_zone(cx, cy, my_team),
+                    allies=tuple(a[0] for a in friends),
+                    enemies=tuple(e[0] for e in foes),
+                    player_in=any(a[0] == self._me for a in friends),
+                    distance=math.hypot(me[0] - cx, me[1] - cy) if me is not None else 9.0,
+                )
+        return best
 
     @property
     def registered_champions(self) -> set[str]:
@@ -649,7 +692,7 @@ class MinimapTracker:
                 self._enemy_pos[det.champion] = (det.nx, det.ny, now_s)
                 self.confirmed_now.append(det)
 
-        self._me = snap.me.champion
+        self._me, self._team = snap.me.champion, snap.me.team
         if self._ally_templates and now_s - self._last_ally_t >= ALLY_EVERY_S:
             self._last_ally_t = now_s
             self.locate_allies(clean, snap, now_s)
@@ -787,4 +830,9 @@ class MinimapTracker:
             parts.append(f"Aliados: {', '.join(allies)} (quem falta na lista pode só não ter sido reconhecido)")
         if items:
             parts.append("Inimigos (últimas aparições; quem não está aqui não foi visto): " + " | ".join(items[:5]))
+        fight = self.fight(now_s, self._team)
+        if fight is not None:
+            where = ZONE_LABELS_PT.get(fight.zone, fight.zone)
+            parts.insert(0, f"TEAMFIGHT AGORA em {where}: {len(fight.allies)} aliados contra {len(fight.enemies)} inimigos"
+                            f" ({'o jogador está nela' if fight.player_in else 'o jogador NÃO está nela'})")
         return "MINIMAPA LOCAL. " + ". ".join(parts) if parts else ""

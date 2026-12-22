@@ -16,11 +16,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import calls
+from .build_plan import BuildPlan
 from .config import Config
-from .ddragon import DataDragonClient
 from .facts import Sightings, contradiction, crowded, is_repetitive, read_towers, siege
+from .habits import Habits
 from .live_api import GameEvent, GameSnapshot, format_clock
 from .mid_knowledge import analyze_wave_clock
+from .minimap_tracker import MapFight
 from .strategist import PlannedCall, Strategist
 
 DRAGON_FIRST_SPAWN_S = 300.0
@@ -247,6 +249,7 @@ class TriggerEngine:
         "_match_start_sent", "_first_gank_warned", "_enemy_lvl6_warned", "_pending_spike",
         "_last_item_spike_s", "_handled_fight_end_s", "_warned_objectives", "_handled_events",
         "_opponent_down_used", "_jungler_down_used", "_last_map_call_s", "_last_siege_call_s",
+        "_item_ready_said", "_item_named", "_last_fight_call_s",
     )
     ITEM_SPIKE_TTL_S = 45.0
     STRATEGY_GAP_S = 60.0
@@ -257,7 +260,9 @@ class TriggerEngine:
         self.config = config
         self.objectives = ObjectiveTracker()
         self.combat = CombatMonitor()
-        self.ddragon: DataDragonClient | None = None
+        self.build = BuildPlan()
+        self.habits = Habits()
+        self.map_fight: Callable[[], MapFight | None] = lambda: None  # preenchido pelo rastreador do minimapa
         self.sightings: Callable[[], Sightings] = dict  # preenchido pelo rastreador do minimapa
         self.strategist = Strategist()
         self._strategy_call: PlannedCall | None = None
@@ -268,6 +273,12 @@ class TriggerEngine:
         self.objectives.reset()
         self.combat.reset()
         self.strategist.reset()
+        self.build.reset()
+        self.habits.reset()
+        self._item_ready_said = 0
+        self._item_named = 0
+        self._last_fight_call_s: float = -999.0
+        self._fight_seen_s: float = -999.0
         self._opponent_down_used = False
         self._jungler_down_used = False
         self._last_map_call_s: float = -999.0
@@ -381,8 +392,12 @@ class TriggerEngine:
             return _call("BASE_UNDER_ATTACK", calls.base_attacked(snap, under))
         if snap.me.is_dead:
             # Morto, o padrão é silêncio (pedido do jogador). Com DEATH_CALLS, só a análise feita depois desta morte.
-            speak = self.config.death_calls and is_sr and not self._spoken_since_death
-            return self._strategic(snap) if speak else None
+            if not is_sr or self._spoken_since_death:
+                return None
+            return self._shop_while_dead(snap) or (self._strategic(snap) if self.config.death_calls else None)
+        trigger = self._fight_elsewhere(snap) if is_sr else None
+        if trigger is not None:
+            return trigger
         if self.combat.in_combat(now_s):
             # Exceções à calmaria: a morte do oponente de rota e a luta que já acabou.
             # São janelas curtas; esperar o silêncio completo faria a call chegar atrasada.
@@ -414,7 +429,7 @@ class TriggerEngine:
         if trigger is not None:
             return trigger  # antes de qualquer plano: com pouca vida, "empurra e desce" é morte certa
 
-        trigger = self._strategic(snap) or self._objective_soon(snap)
+        trigger = self._item_ready(snap) or self._strategic(snap) or self._objective_soon(snap)
         if trigger is not None:
             return trigger
 
@@ -426,8 +441,10 @@ class TriggerEngine:
         return (
             self._objective_free(snap)
             or self._map_numbers(snap)
+            or self._next_item(snap)
             or self._enemy_item_spike(snap)
             or self._gold_to_spend(snap)
+            or self._habit(snap)
             or self._wave_check(snap)
         )
 
@@ -465,6 +482,73 @@ class TriggerEngine:
             self._warned_objectives.update(near)
         return _call("STRATEGY", call.text)
 
+    # ------------------------------------------------------------------
+    # Item alvo, teamfight e hábitos
+    # ------------------------------------------------------------------
+    def _item_ready(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """O ouro acabou de chegar no item que ele está fazendo: uma vez por item."""
+        target, now_s = self.build.target_id, snap.game_time_s
+        if not target or self._item_ready_said == target or now_s < self._fountain_guard_until_s:
+            return None
+        if self.build.missing_gold(snap) > 0 or not self.can_speak(now_s, urgent=True):
+            return None
+        soon = any(-20.0 <= w.seconds_until(now_s) <= 40.0 for w in self.objectives.active_windows(now_s))
+        if soon and snap.phase != "early_lane":
+            return None  # com o objetivo nascendo, ir para a base entrega ele
+        self._item_ready_said = target
+        self._last_gold_alert_s = now_s
+        return _call("ITEM_READY", calls.item_ready(snap, self.build))
+
+    def _shop_while_dead(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """A única coisa útil na tela cinza é a compra. Espera a poeira da luta baixar."""
+        target = self.build.target_id
+        if not target or snap.game_time_s - self._died_at_s < 3.0 or snap.me.respawn_timer < 4.0:
+            return None
+        if self.build.missing_gold(snap) == 0:
+            self._item_ready_said = target
+        self._item_named = target
+        return _call("SHOP", calls.shop_while_dead(snap, self.build))
+
+    def _next_item(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Diz uma vez qual é o item novo, para o jogador nunca ficar em dúvida."""
+        target = self.build.target_id
+        if not target or self._item_named == target or not self.can_speak(snap.game_time_s):
+            return None
+        self._item_named = target
+        return _call("NEXT_ITEM", calls.next_item(snap, self.build), "normal")
+
+    def _fight_elsewhere(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Teamfight no minimapa sem o jogador: ir, não ir ou aproveitar o outro lado."""
+        fight, now_s = self.map_fight(), snap.game_time_s
+        if fight is None or fight.player_in or fight.distance > 2.0 or snap.phase == "early_lane":
+            self._fight_seen_s = -999.0
+            return None
+        if self._fight_seen_s < 0:
+            self._fight_seen_s = now_s  # confirma na leitura seguinte: gente só passando não é luta
+            return None
+        if now_s - self._last_fight_call_s < 45.0 or now_s - self.combat.last_damage_s < 5.0:
+            return None
+        trigger = _call("TEAMFIGHT", calls.fight_elsewhere(snap, fight))
+        if trigger is not None:
+            self._last_fight_call_s = now_s
+        return trigger
+
+    def _habit(self, snap: GameSnapshot) -> CoachTrigger | None:
+        """Farm e visão: só quando não há nada mais importante acontecendo."""
+        now_s = snap.game_time_s
+        if now_s < self._fountain_guard_until_s or not self.can_speak(now_s) or read_towers(snap).base_exposed(True):
+            return None
+        coming = sorted((w.seconds_until(now_s), w.label) for w in self.objectives.active_windows(now_s))
+        coming = [(secs, label) for secs, label in coming if secs > -20.0]
+        if coming and coming[0][0] <= 45.0 and snap.phase != "early_lane":
+            return None
+        side = calls.objective_side(coming[0][1]) if coming else "baixo"
+        kind, line = self.habits.tip(snap, side)
+        if not line:
+            return None
+        self.habits.last_tip_s[kind] = now_s
+        return _call("HABIT", line, "normal")
+
     def _opponent_down(self, snap: GameSnapshot) -> CoachTrigger | None:
         opp, now_s = snap.lane_opponent, snap.game_time_s
         if (
@@ -479,7 +563,7 @@ class TriggerEngine:
             return None
         self._opponent_down_used = True
         self._last_gold_alert_s = now_s
-        return _call("OPPONENT_DOWN", calls.opponent_down(snap, opp, self.ddragon))
+        return _call("OPPONENT_DOWN", calls.opponent_down(snap, opp, self.build))
 
     def _objective_free(self, snap: GameSnapshot) -> CoachTrigger | None:
         """Jungler inimigo morto com objetivo vivo: eles não têm Smite."""
@@ -524,6 +608,8 @@ class TriggerEngine:
         self.objectives.update(snap)
         self.combat.observe(snap)
         self.strategist.observe(snap)
+        self.build.observe(snap)
+        self.habits.observe(snap)
         if snap.lane_opponent is None or not snap.lane_opponent.is_dead:
             self._opponent_down_used = False
         if snap.enemy_jungler is None or not snap.enemy_jungler.is_dead:
@@ -598,7 +684,7 @@ class TriggerEngine:
             if 25.0 <= w.seconds_until(now_s) <= 90.0:
                 soon = f" e volta pr{calls.article(w.label)} em {int(w.seconds_until(now_s))} segundos"
                 break
-        line = calls.after_fight(snap, self._alive_labels(now_s), soon, self.ddragon, self.sightings())
+        line = calls.after_fight(snap, self._alive_labels(now_s), soon, self.build, self.sightings())
         return _call("AFTER_FIGHT", line)
 
     def _big_buff_taken(self, snap: GameSnapshot) -> CoachTrigger | None:
@@ -626,7 +712,7 @@ class TriggerEngine:
                 continue
             self._warned_objectives.add(w.key)
             note = self.objectives.soul_note() if "Dragão" in w.label else ""
-            return _call("OBJECTIVE_SOON", calls.objective_soon(snap, w, secs, note.replace(" (", ", ").replace(")", ""), self.ddragon))
+            return _call("OBJECTIVE_SOON", calls.objective_soon(snap, w, secs, note.replace(" (", ", ").replace(")", ""), self.build))
         return None
 
     # ------------------------------------------------------------------
@@ -686,7 +772,7 @@ class TriggerEngine:
             if snap.my_gold < max(2200, self.config.high_gold_threshold) or contested or since_last < 180.0:
                 return None
             self._last_gold_alert_s = now_s
-            return _call("HIGH_GOLD_RECALL", calls.gold(snap, None, self.ddragon), "normal")
+            return _call("HIGH_GOLD_RECALL", calls.gold(snap, None, self.build), "normal")
 
         # Janela perfeita de Crash + Recall na Wave de Canhão (estilo Challenger!)
         wc = analyze_wave_clock(now_s)
@@ -699,13 +785,13 @@ class TriggerEngine:
         ):
             self._last_gold_alert_s = now_s
             self._last_wave_check_s = now_s
-            return _call("CANNON_RECALL_WINDOW", calls.gold(snap, wc.seconds_to_next_mid_meet, self.ddragon), "normal")
+            return _call("CANNON_RECALL_WINDOW", calls.gold(snap, wc.seconds_to_next_mid_meet, self.build), "normal")
 
         # Ouro acumulado no bolso (hora de planejar crash de wave + recall limpo)
         if snap.my_gold >= self.config.high_gold_threshold and since_last >= 95.0:
             self._last_gold_alert_s = now_s
             self._last_wave_check_s = now_s
-            return _call("HIGH_GOLD_RECALL", calls.gold(snap, None, self.ddragon), "normal")
+            return _call("HIGH_GOLD_RECALL", calls.gold(snap, None, self.build), "normal")
         return None
 
     def _low_hp(self, snap: GameSnapshot) -> CoachTrigger | None:

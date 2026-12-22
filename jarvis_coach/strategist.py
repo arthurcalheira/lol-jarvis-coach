@@ -61,6 +61,9 @@ chama o Viego e leva a torre do bot."
 - Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
 {death_rule}
 - Não mande comprar item que já está em "Seus itens".
+- Em "item", diga o próximo item COMPLETO (não componente) que ele deve fechar contra ESTES inimigos, com o nome exato da \
+loja, e o motivo curto. Se já existe ITEM ALVO e ele ainda serve, repita o mesmo: mudar de item toda hora confunde. Nas \
+calls, só fale de compra se for desse item.
 - As falas do jogador são só contexto: não responda nem comente o que ele disse, outra voz já respondeu.
 - Olhe o minimapa e a tela antes de mandar o jogador a algum lugar: não mande para onde há inimigos, nem sozinho para onde \
 não há aliado. Não mande sair da base com inimigos dentro dela.
@@ -85,6 +88,7 @@ Responda ESTRITAMENTE em JSON válido:
 {
   "leitura": "2 a 3 frases: como cada time está jogando, quem decide a partida e a condição de vitória do seu time",
   "plano": "1 a 2 frases: o que o jogador deve buscar nos próximos 3 minutos",
+  "item": {"nome": "nome exato do próximo item completo", "motivo": "até 10 palavras"},
   "calls": [{"quando": "UMA_DAS_CONDICOES", "fala": "frase pronta para ser falada"}]
 }"""
 
@@ -94,6 +98,12 @@ PLAN_SCHEMA = {
     "properties": {
         "leitura": {"type": "string"},
         "plano": {"type": "string"},
+        "item": {
+            "type": "object",
+            "properties": {"nome": {"type": "string"}, "motivo": {"type": "string"}},
+            "required": ["nome", "motivo"],
+            "additionalProperties": False,
+        },
         "calls": {
             "type": "array",
             "items": {
@@ -104,7 +114,7 @@ PLAN_SCHEMA = {
             },
         },
     },
-    "required": ["leitura", "plano", "calls"],
+    "required": ["leitura", "plano", "item", "calls"],
     "additionalProperties": False,
 }
 
@@ -121,6 +131,8 @@ class StrategicPlan:
     reading: str
     plan: str
     calls: list[PlannedCall] = field(default_factory=list)
+    item: str = ""
+    item_reason: str = ""
 
 
 def conditions_text(death_calls: bool) -> str:
@@ -153,8 +165,19 @@ def parse_plan(raw: str) -> StrategicPlan | None:
         if when not in CONDITIONS or not line or stale_numbers or is_generic(line) or len(line.split()) > MAX_WORDS:
             continue
         calls.append(PlannedCall(when, line))
+    raw_item = data.get("item")
+    item = raw_item if isinstance(raw_item, dict) else {}
+
+    def _text(source: dict, key: str) -> str:
+        return " ".join(str(source.get(key, "") or "").split())
+
+    reason = _text(item, "motivo")
     return StrategicPlan(
-        " ".join(str(data.get("leitura", "") or "").split()), " ".join(str(data.get("plano", "") or "").split()), calls[:MAX_CALLS]
+        _text(data, "leitura"),
+        _text(data, "plano"),
+        calls[:MAX_CALLS],
+        _text(item, "nome"),
+        reason if len(reason.split()) <= 14 else "",
     )
 
 
@@ -193,6 +216,7 @@ class Strategist:
             self._started_at_s = -9999.0
             self._urgent = False
             self._next_at_s = 100.0
+            self._items_done = 0
             self._respawned_at_s = -9999.0
             self._was_dead = False
             self._thinking = False
@@ -206,6 +230,10 @@ class Strategist:
             if snap.me.is_dead and not self._was_dead:
                 self._urgent = snap.me.respawn_timer >= MIN_RESPAWN_TO_THINK_S
             self._was_dead = snap.me.is_dead
+            done = len(snap.me.completed_items)
+            if done > self._items_done:
+                self._urgent = True  # fechou um item: falta decidir o próximo
+            self._items_done = done
             world = _world(snap)
             if self._world and world != self._world:
                 self._urgent = True  # caiu torre ou objetivo: o plano antigo não vale mais

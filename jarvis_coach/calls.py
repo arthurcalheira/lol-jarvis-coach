@@ -8,19 +8,19 @@ Regra da casa: se não há nada específico a dizer, devolva "" e o Jarvis fica 
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
-from .ddragon import DataDragonClient
+from .build_plan import BuildPlan
 from .facts import Sightings, crowded, my_lane, read_base, read_towers, siege
 from .live_api import GameSnapshot, PlayerInfo
-from .mid_knowledge import suggest_next_buy
+from .minimap_tracker import ZONE_AT_PT, MapFight
 
 if TYPE_CHECKING:
     from .triggers import ObjectiveWindow
 
 TOP_SIDE = frozenset({"TOP_LANE", "RIO_SUPERIOR", "SELVA_TOP_ALIADA", "SELVA_TOP_INIMIGA"})
 BOT_SIDE = frozenset({"BOT_LANE", "RIO_INFERIOR", "SELVA_BOT_ALIADA", "SELVA_BOT_INIMIGA"})
+JOIN_DISTANCE = 0.30  # uns 10 segundos andando: dá para chegar com a luta ainda viva
 _NUMBERS = {2: "Dois", 3: "Três", 4: "Quatro", 5: "Cinco"}
 
 
@@ -44,15 +44,14 @@ def objective_side(label: str) -> str:
     return "baixo" if "Dragão" in label else "cima"
 
 
-def closes_now(snap: GameSnapshot, ddragon: DataDragonClient | None) -> str:
-    """Nome do item que o ouro atual já fecha ("" se nenhum)."""
-    match = re.search(r"já fecha:? ([^,(+/]+)", suggest_next_buy(snap, ddragon=ddragon), flags=re.IGNORECASE)
-    return match.group(1).strip() if match else ""
-
-
-def _spend(snap: GameSnapshot, ddragon: DataDragonClient | None) -> str:
-    item = closes_now(snap, ddragon)
-    return f"{_gold(snap)}, fecha {item}" if item else _gold(snap)
+def _spend(snap: GameSnapshot, build: BuildPlan | None) -> str:
+    """Quanto ouro ele tem e no que gastar."""
+    item = build.buys_now(snap) if build is not None else ""
+    if not item:
+        return _gold(snap)
+    if build is not None and build.target and item != build.target:
+        return f"{_gold(snap)}, compra {item}"
+    return f"{_gold(snap)}, fecha {item}"
 
 
 def two_dead_window(players: tuple[PlayerInfo, ...]) -> float:
@@ -90,7 +89,7 @@ BASE_RECOVERY_S = 45.0  # torre do inibidor caiu agora: a wave que a derrubou ai
 
 
 def after_fight(
-    snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDragonClient | None = None, seen: Sightings | None = None
+    snap: GameSnapshot, alive: list[str], soon: str, build: BuildPlan | None = None, seen: Sightings | None = None
 ) -> str:
     """Luta acabou com o jogador vivo: o que os números permitem fazer agora."""
     allies, enemies = snap.allies_alive, snap.enemies_alive
@@ -142,7 +141,7 @@ def after_fight(
     if snap.hp_pct < 0.40:
         return f"Você está com {int(snap.hp_pct * 100)}% de vida. Dá base agora{soon}."
     if snap.my_gold >= 1300 and not snap.me.is_full_build:
-        return f"Luta parelha. Dá base com {_spend(snap, ddragon)}{soon}."
+        return f"Luta parelha. Dá base com {_spend(snap, build)}{soon}."
     return ""
 
 
@@ -158,7 +157,7 @@ def buff_taken(snap: GameSnapshot, name: str, is_ally: bool) -> str:
 
 
 def objective_soon(
-    snap: GameSnapshot, window: "ObjectiveWindow", secs: float, note: str, ddragon: DataDragonClient | None = None
+    snap: GameSnapshot, window: "ObjectiveWindow", secs: float, note: str, build: BuildPlan | None = None
 ) -> str:
     label, side = window.label, objective_side(window.label)
     verb = "nascem" if label.startswith("Larvas") else "nasce"
@@ -167,14 +166,14 @@ def objective_soon(
         if side == "cima" and my_lane(snap) == "bot":
             return ""  # do outro lado do mapa: não é objetivo do bot na fase de rotas
         if snap.my_gold >= 900 and secs >= 55.0:
-            return f"{head} Empurra essa wave, dá base com {_spend(snap, ddragon)} e volta pelo rio de {side}."
+            return f"{head} Empurra essa wave, dá base com {_spend(snap, build)} e volta pelo rio de {side}."
         return f"{head} Empurra a wave do {my_lane(snap)} antes de {'descer' if side == 'baixo' else 'subir'}."
     late_allies = sum(1 for p in snap.allies if p.is_dead and p.respawn_timer > secs - 10.0)
     late_enemies = sum(1 for p in snap.enemies if p.is_dead and p.respawn_timer > secs - 10.0)
     if late_allies - late_enemies >= 2:
         return f"{head} {_NUMBERS.get(late_allies, late_allies)} dos seus não nascem a tempo: não começa essa luta."
     if snap.my_gold >= 1300 and secs >= 55.0 and not snap.me.is_full_build:
-        return f"{head} Dá base já com {_spend(snap, ddragon)}."
+        return f"{head} Dá base já com {_spend(snap, build)}."
     partner = snap.ally_jungler
     if partner is None or partner.is_dead or partner.is_me:
         return ""
@@ -204,8 +203,8 @@ def item_spike(snap: GameSnapshot, champion: str, item: str) -> str:
     return f"{champion} fechou {item}, {'um item' if behind == 1 else f'{behind} itens'} na sua frente. Evita o um contra um."
 
 
-def gold(snap: GameSnapshot, cannon_in_s: float | None, ddragon: DataDragonClient | None = None) -> str:
-    spend = _spend(snap, ddragon)
+def gold(snap: GameSnapshot, cannon_in_s: float | None, build: BuildPlan | None = None) -> str:
+    spend = _spend(snap, build)
     if snap.phase != "early_lane":
         return f"Você tem {spend}, e nenhum objetivo agora. Dá base."
     if cannon_in_s is not None:
@@ -221,13 +220,13 @@ def low_hp(snap: GameSnapshot, seen: Sightings) -> str:
     return f"{int(snap.hp_pct * 100)}% de vida e {_gold(snap)}. Sai da lane e dá base.{warn}"
 
 
-def opponent_down(snap: GameSnapshot, opp: PlayerInfo, ddragon: DataDragonClient | None = None) -> str:
+def opponent_down(snap: GameSnapshot, opp: PlayerInfo, build: BuildPlan | None = None) -> str:
     """Oponente de rota morto na fase de rotas: a janela mais valiosa que o Mid tem."""
     head = f"{opp.champion} fora por {_secs(opp.respawn_timer)}."
     if snap.hp_pct < 0.30:
         return f"{head} Dá base agora, você está com {int(snap.hp_pct * 100)}% de vida."
     if snap.my_gold >= 900 and opp.respawn_timer >= 9.0:
-        return f"{head} Joga a wave na torre e dá base com {_spend(snap, ddragon)}."
+        return f"{head} Joga a wave na torre e dá base com {_spend(snap, build)}."
     return f"{head} Empurra a wave e bate na torre."
 
 
@@ -255,3 +254,39 @@ def map_numbers(snap: GameSnapshot, seen: Sightings, alive: list[str]) -> str:
     else:
         return ""
     return f"{_NUMBERS[min(5, len(group))]} deles {there}: {_names(sorted(group)[:3])}. {plan}"
+
+
+def item_ready(snap: GameSnapshot, build: BuildPlan) -> str:
+    """O ouro chegou no item que ele está fazendo."""
+    if snap.phase == "early_lane":
+        return f"Você já tem ouro pra fechar {build.target}. Joga essa wave na torre e dá base."
+    return f"Você já tem ouro pra fechar {build.target}. Dá base agora."
+
+
+def shop_while_dead(snap: GameSnapshot, build: BuildPlan) -> str:
+    """Tela cinza: só a compra, em poucas palavras."""
+    if build.missing_gold(snap) == 0:
+        return f"Fecha {build.target}."
+    part = build.buys_now(snap)
+    return f"Compra {part}, rumo a {build.target}." if part else ""
+
+
+def next_item(snap: GameSnapshot, build: BuildPlan) -> str:
+    order = "próximo" if snap.me.completed_items else "primeiro"
+    why = build.reason.strip().rstrip(".")
+    return f"Seu {order} item é {build.target}{f': {why}' if why else ''}."
+
+
+def fight_elsewhere(snap: GameSnapshot, fight: MapFight) -> str:
+    """Teamfight visível no minimapa e o jogador fora dela."""
+    place, there, against = ZONE_AT_PT.get(fight.zone, "no mapa"), len(fight.allies), len(fight.enemies)
+    if fight.distance <= JOIN_DISTANCE:
+        if snap.hp_pct < 0.40:
+            return ""
+        if there + 1 >= against:
+            return f"Teamfight {place}, {there} de vocês contra {against}. Vai pra lá agora."
+        return f"Luta {place}, {there} contra {against}. Não entra nessa."
+    if against < 3:
+        return ""
+    target = push_target(snap)
+    return f"{_NUMBERS.get(against, against)} deles estão lutando {place} e você está longe. Bate na {target} agora." if target else ""

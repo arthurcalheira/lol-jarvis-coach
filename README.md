@@ -1,10 +1,10 @@
-# LoL Jarvis Coach v4.6
+# LoL Jarvis Coach v4.7
 
 Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvis do Homem de Ferro** com leitura tática de **Mid Lane Challenger** — projetado para rodar no **Windows 11 sem placa de vídeo dedicada (720p a 60 FPS)** usando pouca CPU e RAM e **custo R$ 0** no Free Tier do Google AI Studio.
 
 ---
 
-## O que o Jarvis v4.6 faz por você
+## O que o Jarvis v4.7 faz por você
 
 - **Voz natural de estúdio com jargões de LoL BR (`gemini-live-1` GA + `gemini-3.8-flash-lite-tts` — R$ 0):**
   - No modo Live (`~0,4s` TTFA), usa a voz **`Orus`** (ou qualquer uma das **107 vozes nativas `pt-BR`** via `--list-voices`) com **barge-in real (<10 ms)** e vocabulário customizado de LoL BR para entender e pronunciar termos como *wave, slow push, freeze, gank, ward, roam, spike, BORK, Cetro Vampírico* com naturalidade de Discord.
@@ -16,7 +16,10 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
   - Calcula o **relógio exato de waves e Waves de Canhão (Season 2026)**, janela do **1º gank (02:20–02:55)**, alerta imediato quando o **Mid inimigo bate nível 6 antes de você**, **próximo item / ouro exato que falta** baseado nos componentes do seu inventário, contra-itemização (RM/Armadura/anti-cura) e **troca Mid → Side lane** quando cai a primeira torre do Bot.
 - **Olha a tela antes de falar (com chave do Claude):** se há inimigo perto de você na hora de uma call de macro, um modelo rápido olha a tela e diz se você está lutando ou já fazendo aquilo. Se estiver, ele fica quieto e anota no log. Sem inimigo perto, a call sai na hora.
 - **Base e Nexus primeiro:** com inimigos na sua base, nenhum outro assunto é falado.
-- **Silêncio quando você morre:** ele fica quieto até você nascer. Se quiser que ele diga o que deu errado em cada morte, coloque `DEATH_CALLS=true` no `.env`.
+- **Um item por vez, avisado na hora:** ele diz qual é o próximo item e avisa no momento em que seu ouro fecha. Se você disser "próximo item é Infinity Edge", passa a valer a sua escolha.
+- **Teamfight pelo minimapa:** vê quando junta gente dos dois times, diz se vale ir e fica quieto se você já está nela.
+- **Farm e visão:** avisa quando seu farm cai, quando seu placar de visão para de subir e quando você esquece a sentinela de controle na bolsa.
+- **Quase silêncio quando você morre:** só diz a compra, em poucas palavras. Se quiser que ele diga o que deu errado em cada morte, coloque `DEATH_CALLS=true` no `.env`.
 - **Serve para outras rotas:** ele percebe em qual rota você está nesta partida e fala os nomes dos itens na língua do seu jogo.
 - **Calls prontas, sem IA no meio:** luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
 - **Estrategista em segundo plano:** o Gemini Helium com raciocínio alto lê a partida inteira a cada ~90 s (quem carrega, quem é pego sozinho, se a vantagem cresce ou some) e deixa calls de macro preparadas, cada uma com sua condição. O programa solta a frase quando a condição acontece. Opcional e **pago**: colando uma chave da Anthropic em `JARVIS_CLAUDE_API_KEY` no `.env`, o Claude faz essa análise no lugar do Gemini, com limite de gasto por partida (`JARVIS_CLAUDE_MAX_USD_PER_MATCH`, padrão US$ 1). Se ele falhar ou o limite acabar, o Gemini assume.
