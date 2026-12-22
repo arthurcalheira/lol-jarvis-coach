@@ -133,7 +133,7 @@ class JarvisCoach:
         self._match_stop_event = threading.Event()
         self._minimap_thread: threading.Thread | None = None
 
-        self._last_player_request_t: float = 0.0  # último PTT/pergunta: o jogador tem prioridade
+        self._last_player_request_t: float = -999.0  # último PTT/pergunta: o jogador tem prioridade
         self._voice_generation = 0  # muda a cada corte de voz, para frases antigas não voltarem
         self._live_retry_at: float = 0.0
         self._live_retry_wait_s: float = 60.0
