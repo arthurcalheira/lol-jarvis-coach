@@ -16,7 +16,9 @@ from .live_api import parse_allgamedata
 from .match_memory import MatchMemory
 from .mid_knowledge import analyze_matchup_and_threats
 from .minimap_tracker import MinimapTracker
+from .prompts import build_match_context
 from .screen import crop_and_encode
+from .team_read import TeamReader
 from .triggers import TriggerEngine
 from .voice import JarvisSpeaker
 
@@ -284,6 +286,26 @@ def run_local_benchmark() -> dict[str, float]:
     print(f"  RAM deste teste                        : {results['ram_mb']:.0f} MB (em jogo soma ~65 MB de voz e conexão)")
     print("  O custo da foto da tela no seu PC aparece no --test-capture.")
     return results
+
+
+def sample_context() -> str:
+    """Contexto de uma partida de exemplo, para testar o estrategista sem abrir o jogo."""
+    kills = [("InimigoMid", "Arthur", 300.0), ("Arthur", "InimigoMid", 640.0), ("InimigoMid", "Arthur", 1010.0)]
+    events = [
+        {"EventID": i, "EventName": "ChampionKill", "EventTime": t, "KillerName": k, "VictimName": v, "Assisters": []}
+        for i, (k, v, t) in enumerate(kills)
+    ]
+    events.append({"EventID": 9, "EventName": "TurretKilled", "EventTime": 900.0, "TurretKilled": "Turret_T1_R_03_A", "KillerName": ""})
+    snap = parse_allgamedata(
+        _build_payload(1130.0, 11, 1400.0, 1500.0, 2000.0, 130, (1, 2, 2), events=events, my_champion="Irelia"),
+        preferred_role="MID",
+    )
+    assert snap is not None
+    engine, memory = TriggerEngine(Config(gemini_api_key="")), MatchMemory()
+    engine.objectives.update(snap)
+    memory.observe(snap)
+    analysis = TeamReader().render(snap, memory.kills())
+    return build_match_context(snap, engine.objectives.summary_text(snap.game_time_s), "", memory.render(), analysis)
 
 
 def run_simulation(config: Config, speak: bool = True) -> None:

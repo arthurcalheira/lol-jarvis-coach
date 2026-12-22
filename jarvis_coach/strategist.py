@@ -69,6 +69,26 @@ Responda ESTRITAMENTE em JSON válido:
   "calls": [{"quando": "UMA_DAS_CONDICOES", "fala": "frase pronta para ser falada"}]
 }"""
 
+# O mesmo formato como JSON Schema, para o Claude (que obedece o esquema em vez do texto).
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "leitura": {"type": "string"},
+        "plano": {"type": "string"},
+        "calls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"quando": {"type": "string", "enum": list(CONDITIONS)}, "fala": {"type": "string"}},
+                "required": ["quando", "fala"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["leitura", "plano", "calls"],
+    "additionalProperties": False,
+}
+
 
 @dataclass
 class PlannedCall:

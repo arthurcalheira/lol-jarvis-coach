@@ -210,7 +210,7 @@ class TestTeamReadAndLog(unittest.TestCase):
     def test_log_keeps_context_hides_key_and_prunes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "partidas"
-            log = MatchLog(folder, secret="AIzaSegredo123")
+            log = MatchLog(folder, secrets=("", "AIzaSegredo123"))
             log.write("LIVE", "conectou com AIzaSegredo123")
             folder.mkdir()
             for i in range(30):

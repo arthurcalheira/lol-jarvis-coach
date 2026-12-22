@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .config import Config
+from .claude_api import ClaudeClient, ClaudeError
 from .ddragon import DataDragonClient
 from .facts import contradiction, is_generic
 from .lcu import DraftSnapshot
@@ -25,7 +26,7 @@ from .live_api import GameSnapshot
 from .mid_knowledge import analyze_draft_for_pool
 from .prompts import GAME_PLAN_RULES, build_match_context
 from .screen import ScreenCapture
-from .strategist import STRATEGIST_FORMAT, STRATEGIST_SYSTEM, StrategicPlan, conditions_text, parse_plan
+from .strategist import PLAN_SCHEMA, STRATEGIST_FORMAT, STRATEGIST_SYSTEM, StrategicPlan, conditions_text, parse_plan
 from .triggers import CoachTrigger
 
 SYSTEM_PROMPT_TEMPLATE = """\
@@ -179,6 +180,13 @@ class GeminiBrain:
         self._model_strikes: dict[str, int] = {}
         self._thinking_unsupported_models: set[str] = set()
         self.on_log: Callable[[str], None] = lambda msg: print(f"[CÉREBRO] {msg}")
+        self.claude = ClaudeClient(
+            config.claude_api_key,
+            config.claude_model,
+            config.claude_effort,
+            config.claude_max_usd_per_match,
+            on_log=lambda msg: self.on_log(msg),
+        )
         self._active_model: str = config.gemini_model
         self._system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             role=config.role,
@@ -195,6 +203,7 @@ class GeminiBrain:
 
     def reset_match_memory(self) -> None:
         self._recent_calls.clear()
+        self.claude.new_match()
 
     def remember_spoken(self, tag: str, text: str) -> None:
         """Sincroniza memória quando a fala veio do modo Live ou do rastreador do minimapa."""
@@ -570,7 +579,9 @@ class GeminiBrain:
 
         return types.Part.from_text(text=text)
 
-    def strategic_plan(self, context: str, capture: ScreenCapture | None = None) -> StrategicPlan | None:
+    def strategic_plan(
+        self, context: str, capture: ScreenCapture | None = None, only_claude: bool = False
+    ) -> StrategicPlan | None:
         """Análise de macro com raciocínio alto. Lenta por natureza: rode em segundo plano."""
         system = STRATEGIST_SYSTEM.format(
             role=self.config.role,
@@ -579,10 +590,30 @@ class GeminiBrain:
             game_plan_rules=GAME_PLAN_RULES,
             conditions=conditions_text(),
         )
+        memory = f"SUAS ÚLTIMAS FALAS (não repita):\n{self._recent_memory_block()}"
+        plan = self._claude_plan(system, f"{context}\n\n{memory}", capture)
+        if plan is None and not only_claude:
+            plan = self._gemini_plan(system, f"{context}\n\n{memory}\n\n{STRATEGIST_FORMAT}", capture)
+        if plan is not None:
+            plan.calls = [c for c in plan.calls if not is_repetitive(c.text, list(self._recent_calls))]
+        return plan
+
+    def _claude_plan(self, system: str, prompt: str, capture: ScreenCapture | None) -> StrategicPlan | None:
+        if not self.claude.available():
+            return None
+        images = [capture.lane_jpeg, capture.minimap_jpeg] if capture is not None else []
+        if images:
+            prompt = f"Imagem 1: a tela do jogo agora. Imagem 2: o minimapa ampliado.\n\n{prompt}"
+        try:
+            return parse_plan(self.claude.ask_json(system, prompt, PLAN_SCHEMA, images))
+        except ClaudeError as exc:
+            self.on_log(f"Claude: {exc} O Gemini faz esta análise.")
+            return None
+
+    def _gemini_plan(self, system: str, prompt: str, capture: ScreenCapture | None) -> StrategicPlan | None:
         candidates = self._candidate_models(preferred=self.config.strategist_model, only_ready=True)
         if not candidates:
             return None
-        prompt = f"{context}\n\nSUAS ÚLTIMAS FALAS (não repita):\n{self._recent_memory_block()}\n\n{STRATEGIST_FORMAT}"
         raw = self._generate(
             self._build_parts(prompt, capture=capture),
             thinking_level=self.config.thinking_strategist,
@@ -591,10 +622,7 @@ class GeminiBrain:
             candidates=candidates[:2],
             system=system,
         )
-        plan = parse_plan(raw)
-        if plan is not None:
-            plan.calls = [c for c in plan.calls if not is_repetitive(c.text, list(self._recent_calls))]
-        return plan
+        return parse_plan(raw)
 
     def answer_voice_question(
         self,

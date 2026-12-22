@@ -16,10 +16,10 @@ KEEP_FILES = 20
 
 
 class MatchLog:
-    def __init__(self, folder: Path, enabled: bool = True, secret: str = "") -> None:
+    def __init__(self, folder: Path, enabled: bool = True, secrets: tuple[str, ...] = ()) -> None:
         self.folder = folder
         self.enabled = enabled
-        self._secret = secret.strip()
+        self._secrets = tuple(s.strip() for s in secrets if len(s.strip()) >= 8)
         self._lock = threading.Lock()
         self._file: TextIO | None = None
         self._before: deque[str] = deque(maxlen=60)  # o que aconteceu antes da partida abrir (conexão etc.)
@@ -27,7 +27,9 @@ class MatchLog:
     def write(self, tag: str, message: str) -> None:
         if not self.enabled:
             return
-        text = message.replace(self._secret, "***") if len(self._secret) >= 8 else message
+        text = message
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
         line = f"[{datetime.datetime.now():%H:%M:%S}] [{tag}] {text}\n"
         with self._lock:
             if self._file is None:

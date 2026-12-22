@@ -1,4 +1,4 @@
-"""Interface de linha de comando do LoL Jarvis Coach v4.1."""
+"""Interface de linha de comando do LoL Jarvis Coach v4.2."""
 
 from __future__ import annotations
 
@@ -75,10 +75,33 @@ def _test_capture(config: Config) -> int:
         cap.close()
 
 
+def _test_claude(config: Config) -> int:
+    """Uma análise de verdade sobre a partida simulada: valida a chave e mostra a qualidade e o custo."""
+    from .simulator import sample_context
+
+    brain = GeminiBrain(config)
+    if not brain.claude.configured:
+        print("[ERRO] Cole sua chave em JARVIS_CLAUDE_API_KEY no .env antes de rodar --test-claude.")
+        return 1
+    if not brain.claude.available():
+        print("[ERRO] JARVIS_CLAUDE_MAX_USD_PER_MATCH está baixo demais para uma única análise deste modelo.")
+        return 1
+    print(f"Pedindo uma análise ao Claude ({config.claude_model}, esforço {config.claude_effort})...")
+    plan = brain.strategic_plan(sample_context(), only_claude=True)
+    if plan is None:
+        print("[ERRO] O Claude não respondeu direito; o motivo está acima. Em jogo, o Gemini assumiria.")
+        return 1
+    print(f"Leitura: {plan.reading}\nPlano: {plan.plan}")
+    for call in plan.calls:
+        print(f"- [{call.when}] {call.text}")
+    print("Claude funcionando: ele será usado no estrategista da próxima partida.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jarvis_coach",
-        description="LoL Jarvis Coach v4.1 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
+        description="LoL Jarvis Coach v4.2 — Coach proativo estilo Jarvis + Mid Challenger (~0,4s Live / Helium, 720p leve).",
     )
     parser.add_argument("--version", action="version", version=f"lol-jarvis-coach {__version__}")
     parser.add_argument("--env", default=None, help="Caminho alternativo para o arquivo .env")
@@ -103,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
         "--test-mic",
         action="store_true",
         help="Grava 4 segundos do microfone e testa pergunta e resposta por voz",
+    )
+    parser.add_argument(
+        "--test-claude",
+        action="store_true",
+        help="Testa a chave do Claude com uma análise do estrategista (gasta alguns centavos de crédito)",
     )
     parser.add_argument("--benchmark", action="store_true", help="Mede uso de CPU/ms local (sem precisar de API)")
     parser.add_argument(
@@ -198,6 +226,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test_capture:
         return _test_capture(config)
+
+    if args.test_claude:
+        return _test_claude(config)
 
     if args.test_mic:
         if not config.has_valid_api_key:

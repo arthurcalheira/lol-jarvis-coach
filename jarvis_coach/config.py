@@ -104,6 +104,13 @@ class Config:
     strategist_model: str = "gemini-helium"
     thinking_strategist: str = "HIGH"
     strategist_interval_s: int = 90
+    # Claude no lugar do Gemini só no estrategista (pago). Sem chave, fica desligado.
+    # Prefixo JARVIS_ de propósito: outros programas usam ANTHROPIC_API_KEY e CLAUDE_*, e herdar deles
+    # gastaria crédito sem o jogador saber.
+    claude_api_key: str = ""
+    claude_model: str = "claude-opus-5-6"
+    claude_effort: str = "medium"
+    claude_max_usd_per_match: float = 1.0
 
     # Perfil do jogador (Mono Irelia Mid + reservas Akali / Ahri)
     role: str = "MID"
@@ -209,6 +216,10 @@ def load_config(env_path: str | Path | None = None) -> Config:
     if tts_engine not in {"auto", "gemini", "edge"}:
         tts_engine = "auto"
 
+    claude_effort = os.environ.get("JARVIS_CLAUDE_EFFORT", "medium").strip().lower()
+    if claude_effort not in {"low", "medium", "high", "xhigh", "max"}:
+        claude_effort = "medium"
+
     fallback_models = tuple(
         m.strip()
         for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
@@ -233,6 +244,10 @@ def load_config(env_path: str | Path | None = None) -> Config:
         strategist_model=os.environ.get("STRATEGIST_MODEL", "gemini-helium").strip() or "gemini-helium",
         thinking_strategist=_env_thinking("GEMINI_THINKING_STRATEGIST", "HIGH"),
         strategist_interval_s=_env_int("STRATEGIST_INTERVAL_S", 90, minimum=45),
+        claude_api_key=os.environ.get("JARVIS_CLAUDE_API_KEY", "").strip(),
+        claude_model=os.environ.get("JARVIS_CLAUDE_MODEL", "").strip() or "claude-opus-5-6",
+        claude_effort=claude_effort,
+        claude_max_usd_per_match=_env_float("JARVIS_CLAUDE_MAX_USD_PER_MATCH", 1.0, minimum=0.0),
         role=role,
         player_rank=os.environ.get("PLAYER_RANK", "Prata/Ouro").strip() or "Prata/Ouro",
         main_champion=os.environ.get("MAIN_CHAMPION", "Irelia").strip() or "Irelia",

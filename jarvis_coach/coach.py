@@ -92,7 +92,9 @@ class JarvisCoach:
         )
 
         self.team_reader = TeamReader()
-        self.match_log = MatchLog(config.logs_dir, enabled=config.match_log, secret=config.gemini_api_key)
+        self.match_log = MatchLog(
+            config.logs_dir, enabled=config.match_log, secrets=(config.gemini_api_key, config.claude_api_key)
+        )
         self.triggers.ddragon = self.ddragon
         self.triggers.sightings = lambda: self.minimap_tracker.sightings(self._game_now())
 
@@ -248,7 +250,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.1 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.2 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
