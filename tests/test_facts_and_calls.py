@@ -94,7 +94,7 @@ class TestReadyCalls(unittest.TestCase):
         events = [kill(1, 400.5, "Eu", "I0")]
         first = engine.evaluate(match(401, {"I0": 16}, events, gold=1150))
         self.assertEqual(first.kind, "OPPONENT_DOWN")
-        self.assertIn("Yasuo morto por 16 segundos", first.line)
+        self.assertIn("Yasuo fora por 16 segundos", first.line)
         second = engine.evaluate(match(409, {"I0": 8}, events, gold=1150))
         self.assertNotEqual(getattr(second, "kind", ""), "OPPONENT_DOWN")
 

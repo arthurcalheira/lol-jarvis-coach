@@ -27,7 +27,16 @@ from .mid_knowledge import analyze_draft_for_pool
 from .macro_guide import PRINCIPLES
 from .prompts import GAME_PLAN_RULES, build_match_context
 from .screen import ScreenCapture
-from .strategist import PLAN_SCHEMA, STRATEGIST_FORMAT, STRATEGIST_SYSTEM, StrategicPlan, conditions_text, parse_plan
+from .strategist import (
+    DEATH_RULE,
+    PLAN_SCHEMA,
+    SILENT_DEATH_RULE,
+    STRATEGIST_FORMAT,
+    STRATEGIST_SYSTEM,
+    StrategicPlan,
+    conditions_text,
+    parse_plan,
+)
 from .triggers import CoachTrigger
 
 SYSTEM_PROMPT_TEMPLATE = """\
@@ -662,7 +671,8 @@ class GeminiBrain:
             main_champion=self.config.main_champion,
             principles=PRINCIPLES,
             game_plan_rules=GAME_PLAN_RULES,
-            conditions=conditions_text(),
+            conditions=conditions_text(self.config.death_calls),
+            death_rule=DEATH_RULE if self.config.death_calls else SILENT_DEATH_RULE,
         )
         memory = f"SUAS ÚLTIMAS FALAS (não repita):\n{self._recent_memory_block()}"
         plan = self._claude_plan(system, f"{context}\n\n{memory}", capture)
@@ -763,7 +773,7 @@ class GeminiBrain:
             ddragon=self._ddragon,
         )
         prompt = (
-            "Você está acompanhando o Champ Select do jogador como coach Challenger de Mid.\n"
+            "Você está acompanhando o Champ Select do jogador como coach Challenger da rota dele.\n"
             f"{draft.to_prompt_context()}\n"
             f"{pool_note}\n\n"
             "Dê uma orientação cirúrgica de 1 a 2 frases curtas em PT-BR: se ele ainda não escolheu, diga "
@@ -791,7 +801,7 @@ class GeminiBrain:
             "para você mesmo consultar durante a partida que vai começar:\n"
             f"{draft.to_prompt_context()}\n"
             f"{pool_note}\n\n"
-            "Inclua apenas: 1) Plano níveis 1-3 da wave no Mid; 2) Principal condição de vitória do Mid; "
+            "Inclua apenas: 1) Plano níveis 1-3 da wave na rota dele; 2) Principal condição de vitória da rota; "
             "3) Ameaça de gank/comp inimiga; 4) Item situacional chave se o inimigo ficar forte."
         )
         parts = self._build_parts(prompt)

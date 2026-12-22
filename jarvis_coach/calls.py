@@ -12,7 +12,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .ddragon import DataDragonClient
-from .facts import Sightings, crowded, read_base, read_towers, siege
+from .facts import Sightings, crowded, my_lane, read_base, read_towers, siege
 from .live_api import GameSnapshot, PlayerInfo
 from .mid_knowledge import suggest_next_buy
 
@@ -80,6 +80,12 @@ def base_attacked(snap: GameSnapshot, under: str) -> str:
     return f"Eles entraram na sua base, {snap.allies_alive} contra {snap.enemies_alive}. Volta e defende com o time."
 
 
+def _way_in(snap: GameSnapshot) -> str:
+    """Rota por onde a base inimiga já está aberta ("" se nenhuma)."""
+    down = read_base(snap, False).inhibs_down
+    return (down[0] if down else read_towers(snap).open_lane(False)).lower()
+
+
 BASE_RECOVERY_S = 45.0  # torre do inibidor caiu agora: a wave que a derrubou ainda está lá dentro
 
 
@@ -102,6 +108,8 @@ def after_fight(
             return ""
         if read_base(snap, False).nexus_towers_down or (enemies == 0 and open_lane and window >= 20.0):
             plan = "Vai direto no Nexus, termina o jogo."
+        elif dead >= 3 and window >= 20.0 and snap.hp_pct >= 0.30 and (lane := _way_in(snap)):
+            plan = f"Entra pelo {lane} com o time e termina o jogo."
         elif read_base(snap, True).last_loss_age_s <= BASE_RECOVERY_S:
             plan = "Eles acabaram de abrir sua base: limpa a wave dela antes de sair."
         elif snap.hp_pct < 0.45:
@@ -116,6 +124,8 @@ def after_fight(
             plan = "Arauto agora."
         else:
             target = push_target(snap)
+            if target.startswith("torre do inibidor") and window < 25.0:
+                return ""  # eles nascem ao lado dela: não dá tempo de derrubar e sair
             plan = f"Leva a {target}." if target else "Entra na base com o time."
         return f"{head} {plan}"
 
@@ -154,9 +164,11 @@ def objective_soon(
     verb = "nascem" if label.startswith("Larvas") else "nasce"
     head = f"{label} {verb} em {_secs(secs)}{note}."
     if snap.phase == "early_lane":
+        if side == "cima" and my_lane(snap) == "bot":
+            return ""  # do outro lado do mapa: não é objetivo do bot na fase de rotas
         if snap.my_gold >= 900 and secs >= 55.0:
             return f"{head} Empurra essa wave, dá base com {_spend(snap, ddragon)} e volta pelo rio de {side}."
-        return f"{head} Empurra a wave do mid antes de {'descer' if side == 'baixo' else 'subir'}."
+        return f"{head} Empurra a wave do {my_lane(snap)} antes de {'descer' if side == 'baixo' else 'subir'}."
     late_allies = sum(1 for p in snap.allies if p.is_dead and p.respawn_timer > secs - 10.0)
     late_enemies = sum(1 for p in snap.enemies if p.is_dead and p.respawn_timer > secs - 10.0)
     if late_allies - late_enemies >= 2:
@@ -175,7 +187,7 @@ def first_gank(snap: GameSnapshot, seen: Sightings) -> str:
     if age <= 40.0 and zone in TOP_SIDE | BOT_SIDE:
         here, away = ("cima", "baixo") if zone in TOP_SIDE else ("baixo", "cima")
         return f"{name} foi visto no lado de {here} faz {_secs(age)}. O gank vem de lá: ward em {here} e joga pro lado de {away}."
-    return f"Hora do primeiro gank do {name}. Ward num rio agora e joga colado nesse lado."
+    return f"Hora do primeiro gank de {name}. Ward num rio agora e joga colado nesse lado."
 
 
 def enemy_level6(snap: GameSnapshot, opp: PlayerInfo) -> str:
@@ -211,7 +223,7 @@ def low_hp(snap: GameSnapshot, seen: Sightings) -> str:
 
 def opponent_down(snap: GameSnapshot, opp: PlayerInfo, ddragon: DataDragonClient | None = None) -> str:
     """Oponente de rota morto na fase de rotas: a janela mais valiosa que o Mid tem."""
-    head = f"{opp.champion} morto por {_secs(opp.respawn_timer)}."
+    head = f"{opp.champion} fora por {_secs(opp.respawn_timer)}."
     if snap.hp_pct < 0.30:
         return f"{head} Dá base agora, você está com {int(snap.hp_pct * 100)}% de vida."
     if snap.my_gold >= 900 and opp.respawn_timer >= 9.0:
@@ -220,7 +232,7 @@ def opponent_down(snap: GameSnapshot, opp: PlayerInfo, ddragon: DataDragonClient
 
 
 def objective_free(jungler: PlayerInfo, label: str) -> str:
-    return f"{jungler.champion} morto por {_secs(jungler.respawn_timer)}, eles estão sem Smite. Chama o time pr{article(label)}."
+    return f"{jungler.champion} fora por {_secs(jungler.respawn_timer)}, eles estão sem Smite. Chama o time pr{article(label)}."
 
 
 def map_numbers(snap: GameSnapshot, seen: Sightings, alive: list[str]) -> str:

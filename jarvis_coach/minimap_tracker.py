@@ -1,8 +1,7 @@
 """Rastreador local ultraleve do minimapa a 2 FPS (sem GPU, PyTorch, OpenCV ou NumPy).
 
-1. Operações em C do Pillow (`split`, `ImageChops`) + BFS nos pixels vermelhos acham os anéis dos
-   inimigos. Quando o anel está grudado em minions ou em outro campeão, procura o círculo do
-   tamanho conhecido DENTRO da mancha, em vez de confiar na caixa inteira.
+1. Operações em C do Pillow (`split`, `ImageChops`) separam a cor exata da borda (vermelha = inimigo, azul =
+   aliado), e uma votação acha os círculos do tamanho do ícone de campeão, mesmo colados ou meio cobertos.
 2. Compara o miolo do anel (12x12 RGB, correlação normalizada) só com os inimigos vivos, e exige
    folga sobre o segundo colocado: ping vermelho e efeito de teleporte não podem virar campeão.
 3. Guarda o caminho recente de cada campeão. "Vindo para o Mid" só é dito quando a distância até o
@@ -162,7 +161,6 @@ class RingCandidate:
     nx: float
     ny: float
     radius_norm: float
-    score: int
 
 
 @dataclass(frozen=True)
@@ -197,9 +195,9 @@ def _circle_offsets(radius: float) -> tuple[tuple[int, int], ...]:
 
 
 def _rings_inside_blob(
-    pixels: list[int], radius: float, max_rings: int, min_share: float = 0.50
+    pixels: list[int], radius: float, max_rings: int, min_share: float
 ) -> list[tuple[int, int]]:
-    """Acha círculos de raio conhecido dentro de uma mancha vermelha (votação tipo Hough).
+    """Acha círculos de raio conhecido entre os pixels da cor da borda (votação tipo Hough).
 
     É o que separa o campeão dos minions encostados nele e dois inimigos colados. É também a parte
     mais cara do rastreador, por isso: grade com borda de folga (dispensa checar limites) e, a cada
@@ -237,100 +235,38 @@ def _rings_inside_blob(
     return centers
 
 
-def find_enemy_ring_candidates(
-    minimap_img: Image.Image,
-    known_radius: float = 0.0,
-    min_diam_px: int = 6,
-    max_diam_px: int = 24,
-    max_candidates: int = 8,
-) -> list[RingCandidate]:
-    """Localiza anéis vermelhos ocos no minimapa via componentes conectados.
-
-    `known_radius` (normalizado) é o tamanho de campeão já aprendido nesta partida (0 = ainda não).
-    """
-    small = minimap_img.convert("RGB").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
-    r, g, b = small.split()
-
-    # Vermelho puro da borda inimiga: min(R - G, R - B) >= 65
-    redness = ImageChops.darker(ImageChops.subtract(r, g), ImageChops.subtract(r, b))
-    raw = redness.point(lambda v: 255 if v >= 65 else 0).tobytes()
-    w = GRID_SIZE
-    visited = bytearray(w * w)
-    candidates: list[RingCandidate] = []
-    known_px = known_radius * w
-
-    start = raw.find(255)
-    while start != -1:
-        if visited[start]:
-            start = raw.find(255, start + 1)
-            continue
-        # BFS 8-conectado apenas nos pixels vermelhos (~200-500 pixels por minimapa)
-        visited[start] = 1
-        pixels = [start]
-        for cur in pixels:
-            cy, cx = divmod(cur, w)
-            for ny in range(max(0, cy - 1), min(w, cy + 2)):
-                row = ny * w
-                for nidx in range(row + max(0, cx - 1), row + min(w, cx + 2)):
-                    if raw[nidx] and not visited[nidx]:
-                        visited[nidx] = 1
-                        pixels.append(nidx)
-        start = raw.find(255, start + 1)
-
-        xs = [p % w for p in pixels]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(pixels) // w, max(pixels) // w
-        bw, bh = max_x - min_x + 1, max_y - min_y + 1
-        if bw < min_diam_px or bh < min_diam_px:
-            continue
-
-        looks_round = max(bw, bh) <= max_diam_px and 0.75 <= bw / bh <= 1.34
-        right_size = known_px <= 0 or abs((bw + bh) * 0.25 - known_px) <= max(1.0, known_px * 0.22)
-        if looks_round and right_size:
-            if _is_hollow(raw, len(pixels), min_x, max_x, min_y, max_y):
-                candidates.append(
-                    RingCandidate(
-                        nx=(min_x + max_x + 1) * 0.5 / w,
-                        ny=(min_y + max_y + 1) * 0.5 / w,
-                        radius_norm=(bw + bh) * 0.25 / w,
-                        score=min(100, len(pixels) * 2),
-                    )
-                )
-            continue
-
-        # Mancha irregular: minions grudados no anel, inimigos sobrepostos, aliado por cima...
-        # Sem tamanho aprendido ainda, o lado menor da mancha é o melhor palpite.
-        radius = known_px if known_px > 0 else min(bw, bh) * 0.5
-        if radius <= max_diam_px * 0.5:
-            for cx, cy in _rings_inside_blob(pixels, radius - 0.5, max_rings=5):
-                candidates.append(
-                    RingCandidate(nx=(cx + 0.5) / w, ny=(cy + 0.5) / w, radius_norm=radius / w, score=60)
-                )
-
-    candidates.sort(key=lambda c: c.score, reverse=True)
-    return candidates[:max_candidates]
-
-
-def _is_hollow(raw: bytes, area: int, min_x: int, max_x: int, min_y: int, max_y: int) -> bool:
-    """Anel tem miolo não vermelho (rejeita torres/pontos cheios, aceita rosto com detalhe vermelho)."""
-    bw, bh = max_x - min_x + 1, max_y - min_y + 1
-    if not 0.12 <= area / float(bw * bh) <= 0.86:
-        return False
-    mx, my = max(1, bw // 4), max(1, bh // 4)
-    rows = [raw[y * GRID_SIZE + min_x + mx : y * GRID_SIZE + max_x - mx + 1] for y in range(min_y + my, max_y - my + 1)]
-    total = sum(map(len, rows))
-    return total > 0 and sum(row.count(255) for row in rows) / total <= 0.72
-
-
-# Raio do ícone de campeão em relação ao minimapa, medido em telas reais (12 px num mapa de 162).
+# Raio do ícone de campeão em relação ao minimapa, medido em telas reais (12 px num mapa de 162). É fixo de
+# propósito: quando era aprendido durante a partida, uma torre lida como campeão no começo ensinou o tamanho
+# errado e o rastreador passou 30 minutos sem ver quase nenhum inimigo.
 ICON_RADIUS = 0.074
+MIN_RING_SHARE = 0.30  # fração do círculo que precisa aparecer: ícones se cobrem o tempo todo
+
+
+def _find_rings(mask: Image.Image, radius: float, max_rings: int) -> list[RingCandidate]:
+    """Círculos do tamanho do ícone numa máscara de cor em resolução original.
+
+    A cor é separada antes de reduzir: a borda tem 1 px e, reduzida primeiro, se misturaria com o fundo.
+    """
+    raw = mask.resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BOX).point(lambda v: 255 if v >= 70 else 0).tobytes()
+    pixels = [i for i, v in enumerate(raw) if v]
+    if not pixels or len(pixels) > 1600:
+        return []
+    centers = _rings_inside_blob(pixels, radius * GRID_SIZE, max_rings, MIN_RING_SHARE)
+    return [RingCandidate((x + 0.5) / GRID_SIZE, (y + 0.5) / GRID_SIZE, radius) for x, y in centers]
+
+
+def find_enemy_rings(minimap_img: Image.Image, radius: float = ICON_RADIUS, max_rings: int = 9) -> list[RingCandidate]:
+    """Anéis vermelhos dos inimigos (borda medida em (228, 61, 50)). Torres e minions são pequenos demais."""
+    r, g, b = minimap_img.convert("RGB").split()
+    redness = ImageChops.darker(ImageChops.subtract(r, g), ImageChops.subtract(r, b))
+    mask = ImageChops.darker(redness.point(lambda v: 255 if v >= 120 else 0), r.point(lambda v: 255 if v >= 185 else 0))
+    return _find_rings(mask, radius, max_rings)
 
 
 def find_ally_rings(minimap_img: Image.Image, radius: float = ICON_RADIUS, max_rings: int = 6) -> list[RingCandidate]:
     """Anéis azuis dos aliados e do próprio jogador (a borda é a mesma, medida em (80, 160, 227)).
 
     O rio e as torres também são azuis, mas o rio nunca chega nesse brilho e as torres puxam para o verde.
-    A cor é testada na resolução original: o anel tem 1 px e, reduzido antes, viraria cor de rio.
     """
     r, g, b = minimap_img.convert("RGB").split()
     mask = ImageChops.darker(
@@ -340,12 +276,51 @@ def find_ally_rings(minimap_img: Image.Image, radius: float = ICON_RADIUS, max_r
             ImageChops.subtract(b, g).point(lambda v: 255 if v >= 45 else 0),
         ),
     )
-    raw = mask.resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BOX).point(lambda v: 255 if v >= 70 else 0).tobytes()
-    pixels = [i for i, v in enumerate(raw) if v]
-    if not pixels or len(pixels) > 1200:
-        return []
-    centers = _rings_inside_blob(pixels, radius * GRID_SIZE, max_rings=max_rings, min_share=0.30)
-    return [RingCandidate((x + 0.5) / GRID_SIZE, (y + 0.5) / GRID_SIZE, radius, 60) for x, y in centers]
+    return _find_rings(mask, radius, max_rings)
+
+
+# Retângulo branco que mostra o que a câmera enxerga, em fração do minimapa (47 x 28 px num mapa de 162)
+CAMERA_W, CAMERA_H = 0.290, 0.170
+
+
+def split_camera(rgb: Image.Image) -> tuple[Image.Image, tuple[float, float] | None]:
+    """Devolve o minimapa sem o retângulo da câmera e o centro dele (None se não apareceu).
+
+    As linhas brancas passam por cima do retrato e sozinhas derrubavam o reconhecimento; e o jogador
+    quase sempre está perto do centro da câmera, o que ajuda a achá-lo quando outro ícone o cobre.
+    """
+    w, h = rgb.size
+    r, g, b = rgb.split()
+    white = ImageChops.darker(ImageChops.darker(r, g), b).point(lambda v: 255 if v >= 225 else 0)
+    box_w, box_h = CAMERA_W * w, CAMERA_H * h
+    rows = white.resize((1, h), Image.Resampling.BOX).tobytes()
+    ys = [y for y, v in enumerate(rows) if v / 255 * w >= box_w * 0.5]
+    if not ys:
+        return rgb, None
+    top, bottom = ys[0], ys[-1]
+    cols = white.crop((0, top, w, bottom + 1)).resize((w, 1), Image.Resampling.BOX).tobytes()
+    xs = [x for x, v in enumerate(cols) if v >= 160] if bottom - top >= box_h * 0.3 else []
+    if not xs or xs[-1] - xs[0] > box_w * 1.15 or bottom - top > box_h * 1.15:
+        return rgb, None
+
+    clean = rgb.copy()
+    span = (max(0, xs[0] - round(box_w)), min(w, xs[-1] + round(box_w) + 1))
+    for y in ys:  # cada linha branca vira cópia da linha limpa mais próxima
+        source = next((c for d in (1, -1, 2, -2, 3, -3) if 0 <= (c := y + d) < h and c not in ys), None)
+        if source is not None:
+            clean.paste(rgb.crop((span[0], source, span[1], source + 1)), (span[0], y))
+    for x in xs:
+        source = next((c for d in (1, -1, 2, -2, 3, -3) if 0 <= (c := x + d) < w and c not in xs), None)
+        if source is not None:
+            clean.paste(clean.crop((source, top, source + 1, bottom + 1)), (x, top))
+
+    # Na beira do mapa um lado some: o centro sai do lado que ficou.
+    def _center(low: float, high: float, size: float, limit: int) -> float:
+        if high - low >= size * 0.8:
+            return (low + high) / 2
+        return high - size / 2 if low < limit / 2 else low + size / 2
+
+    return clean, (_center(xs[0], xs[-1], box_w, w) / w, _center(top, bottom, box_h, h) / h)
 
 
 class _Track:
@@ -404,6 +379,8 @@ class MapView:
 ALLY_EVERY_S = 1.4  # aliados não precisam do ritmo cheio: só o inimigo gera alerta de gank
 NEAR_ME = 0.11  # ~1600 unidades: distância de luta ou de chegar em 2 a 3 segundos
 VIEW_MAX_AGE_S = 4.0
+CAMERA_NEAR = 0.10  # nas telas reais o jogador ficou a até 0,08 do centro da câmera
+CAMERA_BONUS = 0.20
 
 
 class MinimapTracker:
@@ -438,8 +415,8 @@ class MinimapTracker:
         self._unnamed: list[str] = []
         self._last_ally_t = -999.0
         self._me = ""
+        self._camera: tuple[float, float] | None = None  # centro do que o jogador está vendo
         self._tracks: dict[str, _Track] = {}
-        self._radii: deque[float] = deque(maxlen=25)
         self._last_seen: dict[str, tuple[str, float]] = {}  # champ -> (zone, t)
         self._last_alert_t = -999.0
         self._champ_alert_t: dict[tuple[str, str], float] = {}
@@ -470,16 +447,19 @@ class MinimapTracker:
         templates = {c: v for c, v in self._ally_templates.items() if c in alive}
         if not templates:
             return
+        me = snap.me.champion
         rings = find_ally_rings(rgb)
-        pairs = [
-            (sim, idx, champ)
-            for idx, ring in enumerate(rings)
-            for champ, sim in self._identify(rgb, ring, templates, threshold=0.58, margin=0.05)
-        ]
-        found: dict[str, int] = {}
-        for _, idx, champ in sorted(pairs, reverse=True):
-            if champ not in found and idx not in found.values():
-                found[champ] = idx
+        in_view = [self._camera_distance(ring) for ring in rings]
+        table = [self._similarities(rgb, ring, templates) for ring in rings]
+        for idx, sims in enumerate(table):
+            if me in sims and in_view[idx] <= CAMERA_NEAR:
+                sims[me] += CAMERA_BONUS
+        found = self._match_allies(table, in_view, me)
+        if me in alive and me not in found:
+            # Ícone do jogador coberto por outro: quem está no centro da câmera e não é mais ninguém é ele.
+            left = [i for i in range(len(rings)) if i not in found.values() and in_view[i] <= CAMERA_NEAR]
+            if left:
+                found[me] = min(left, key=in_view.__getitem__)
         # O retrato falha quando outro ícone ou o retângulo da câmera cobre parte dele: segue o caminho.
         for idx, ring in enumerate(rings):
             if idx in found.values():
@@ -502,6 +482,28 @@ class MinimapTracker:
             classify_sr_zone(ring.nx, ring.ny, snap.me.team) for i, ring in enumerate(rings) if i not in found.values()
         ]
 
+    def _camera_distance(self, ring: RingCandidate) -> float:
+        if self._camera is None:
+            return 9.0
+        # A câmera centraliza o campeão um pouco abaixo do meio do retângulo.
+        return math.hypot(ring.nx - self._camera[0], ring.ny - self._camera[1] - 0.025)
+
+    @staticmethod
+    def _match_allies(table: list[dict[str, float]], in_view: list[float], me: str) -> dict[str, int]:
+        """Um campeão por anel, do mais claro para o mais duvidoso: cada certeza tira um nome da disputa."""
+        found: dict[str, int] = {}
+        order = sorted(range(len(table)), key=lambda i: max(table[i].values(), default=-1.0), reverse=True)
+        for idx in order:
+            ranked = sorted(((sim, c) for c, sim in table[idx].items() if c not in found), reverse=True)
+            if not ranked:
+                continue
+            sim, champ = ranked[0]
+            runner_up = ranked[1][0] if len(ranked) > 1 else -1.0
+            needed = 0.75 if champ == me and 0.25 < in_view[idx] < 9.0 else 0.58  # longe da câmera, só com certeza
+            if sim >= needed and sim - runner_up >= 0.05:
+                found[champ] = idx
+        return found
+
     def view(self, now_s: float) -> MapView:
         allies = {c: (zone, now_s - t) for c, (_, _, zone, t) in list(self._ally_pos.items()) if now_s - t <= VIEW_MAX_AGE_S}
         allies.pop(self._me, None)
@@ -520,29 +522,18 @@ class MinimapTracker:
     def registered_champions(self) -> set[str]:
         return set(self._templates.keys())
 
-    def assume_icon_radius(self, radius_norm: float) -> None:
-        """Informa o tamanho do ícone sem precisar aprendê-lo (benchmark e testes)."""
-        self._radii.extend([radius_norm] * 5)
-
-    @property
-    def known_radius(self) -> float:
-        """Raio típico do ícone de campeão nesta partida (0 enquanto não há leituras boas)."""
-        if len(self._radii) < 4:
-            return 0.0
-        return sorted(self._radii)[len(self._radii) // 2]
-
     def detect_frame(
         self,
         minimap_img: Image.Image,
         alive_enemies: set[str],
         my_team: str = "ORDER",
     ) -> list[MinimapDetection]:
-        """Executa detecção invariante à escala de 1 quadro do minimapa."""
+        """Quem está visível neste quadro do minimapa."""
         templates = {c: v for c, v in self._templates.items() if c in alive_enemies}
         if not templates:
             return []
         rgb = minimap_img.convert("RGB")
-        candidates = find_enemy_ring_candidates(rgb, known_radius=self.known_radius)
+        candidates = find_enemy_rings(rgb)
         pairs: list[tuple[float, int, str]] = []
         for idx, cand in enumerate(candidates):
             pairs.extend((sim, idx, champ) for champ, sim in self._identify(rgb, cand, templates))
@@ -575,10 +566,22 @@ class MinimapTracker:
         rgb: Image.Image,
         cand: RingCandidate,
         templates: dict[str, tuple[float, ...]],
-        threshold: float | None = None,
-        margin: float | None = None,
     ) -> list[tuple[str, float]]:
         """Diz qual campeão está no anel, ou lista vazia se não há certeza suficiente."""
+        ranked = sorted(self._similarities(rgb, cand, templates).items(), key=itemgetter(1), reverse=True)
+        if not ranked:
+            return []
+        champ, sim = ranked[0]
+        runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
+        if sim < self.similarity_threshold or sim - runner_up < self.similarity_margin:
+            return []
+        return [(champ, sim)]
+
+    @staticmethod
+    def _similarities(
+        rgb: Image.Image, cand: RingCandidate, templates: dict[str, tuple[float, ...]]
+    ) -> dict[str, float]:
+        """Quanto o miolo do anel parece com cada retrato (vazio se não parece com nenhum)."""
         mw, mh = rgb.size
         r_px = cand.radius_norm * min(mw, mh)
         best: dict[str, float] = {}
@@ -603,7 +606,7 @@ class MinimapTracker:
         cx, cy = cand.nx * mw, cand.ny * mh
         top = max(_score(cx, cy, max(3.0, r_px * f)) for f in (0.64, 0.80))
         if top < 0.10:
-            return []  # não parece com ninguém: não gasta CPU insistindo
+            return {}  # não parece com ninguém: não gasta CPU insistindo
         if top < 0.80:
             # A grade de 96 células erra o centro em ~1px: testa em volta, só com o miolo do retrato
             half = max(3.0, r_px * 0.68)
@@ -612,14 +615,7 @@ class MinimapTracker:
                 if _score(cx + dx * step, cy + dy * step, half) >= 0.84:
                     break
 
-        ranked = sorted(best.items(), key=itemgetter(1), reverse=True)
-        champ, sim = ranked[0]
-        runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
-        threshold = self.similarity_threshold if threshold is None else threshold
-        margin = self.similarity_margin if margin is None else margin
-        if sim < threshold or sim - runner_up < margin:
-            return []
-        return [(champ, sim)]
+        return best
 
     def update(
         self,
@@ -644,9 +640,8 @@ class MinimapTracker:
 
         alive = {e.champion for e in snap.enemies if not e.is_dead}
         self.confirmed_now = []
-        for det in self.detect_frame(minimap_img, alive_enemies=alive, my_team=snap.me.team):
-            if det.similarity >= 0.75:
-                self._radii.append(det.radius_norm)
+        clean, self._camera = split_camera(minimap_img.convert("RGB"))
+        for det in self.detect_frame(clean, alive_enemies=alive, my_team=snap.me.team):
             track = self._tracks.setdefault(det.champion, _Track())
             track.add(now_s, det.nx, det.ny, det.similarity >= 0.75, self.confirm_frames)
             if track.confirmed:
@@ -657,7 +652,7 @@ class MinimapTracker:
         self._me = snap.me.champion
         if self._ally_templates and now_s - self._last_ally_t >= ALLY_EVERY_S:
             self._last_ally_t = now_s
-            self.locate_allies(minimap_img.convert("RGB"), snap, now_s)
+            self.locate_allies(clean, snap, now_s)
 
         alert = self._next_alert(snap, now_s, can_alert)
         return [alert] if alert is not None else []
@@ -752,7 +747,7 @@ class MinimapTracker:
             if opponent is not None and opponent.is_dead:
                 message = f"{det.champion} {where} e {opponent.champion} morto. Mid livre, empurra a wave."
             else:
-                message = f"{det.champion} {where} agora: {opponent.champion if opponent else 'seu oponente'} está sem ajuda dele."
+                message = f"{det.champion} {where} agora: {opponent.champion if opponent else 'seu oponente'} está sem ajuda do jungler."
         else:
             message = f"{det.champion} {where}. Cuidado com esse lado."
         self._last_alert_t = now_s

@@ -40,11 +40,11 @@ JUST_RESPAWNED_S = 12.0
 
 STRATEGIST_SYSTEM = """\
 Você é o ESTRATEGISTA do Jarvis: um analista de macro de League of Legends no nível de um técnico de time \
-profissional, na Season 2026. O jogador é {role}, elo {rank}, mono {main_champion}.
+profissional, na Season 2026. O jogador costuma ser {role}, elo {rank}, mono {main_champion}; a rota e o campeão desta partida estão nos dados e são o que vale.
 
 Você não reage a lances: outro sistema já avisa de gank, vida baixa, ouro parado e objetivo nascendo. Seu trabalho é \
 o que exige pensar: qual é a condição de vitória de cada time, quem do time do jogador vale a pena acompanhar, quem \
-está sendo pego sozinho, o que o inimigo vai querer fazer e como o jogador, sozinho no Mid, muda isso.
+está sendo pego sozinho, o que o inimigo vai querer fazer e como o jogador, na rota dele, muda isso.
 
 Você vai demorar para responder e o jogo não para. Então prepare calls para o que está PRESTES a acontecer, cada uma \
 com a condição em que ela deve ser solta. O sistema confere a condição e fala a frase no momento certo.
@@ -59,10 +59,9 @@ REGRAS DAS CALLS:
 desta partida (cite campeão, rota, torre ou objetivo). Exemplo do nível esperado: "O Darius deles está sozinho no top: \
 chama o Viego e leva a torre do bot."
 - Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
-- Se o jogador está morto: diga em JOGADOR_MORTO o que causou ESTA morte (veja quem matou, com quem, onde e com que \
-vida ele estava) e o que fazer diferente por causa dela, ou o que comprar contra quem o matou. Nada que serviria para outra morte. \
-Fale do erro no passado ("ficou depois do abate"), nunca como ordem para agora ("sai antes do Teemo chegar"): ele está na tela cinza.
+{death_rule}
 - Não mande comprar item que já está em "Seus itens".
+- As falas do jogador são só contexto: não responda nem comente o que ele disse, outra voz já respondeu.
 - Olhe o minimapa e a tela antes de mandar o jogador a algum lugar: não mande para onde há inimigos, nem sozinho para onde \
 não há aliado. Não mande sair da base com inimigos dentro dela.
 - Não conte com o Teleporte: não dá para saber se está pronto. Não o cite.
@@ -72,6 +71,14 @@ não há aliado. Não mande sair da base com inimigos dentro dela.
 - Prefira condições diferentes entre si, para haver call pronta tanto se a próxima luta der certo quanto se der errado.
 - Uma call ótima vale mais que quatro medianas. Se não houver nada bom, devolva a lista vazia.
 """
+
+DEATH_RULE = """\
+- Se o jogador está morto: diga em JOGADOR_MORTO o que causou ESTA morte (veja quem matou, com quem, onde e com que \
+vida ele estava) e o que fazer diferente por causa dela, ou o que comprar contra quem o matou. Nada que serviria para outra morte. \
+Fale do erro no passado ("ficou depois do abate"), nunca como ordem para agora ("sai antes do Teemo chegar"): ele está na tela cinza."""
+SILENT_DEATH_RULE = (
+    "- Se o jogador está morto, não escreva sobre a morte: ele pediu silêncio na tela cinza. Prepare JOGADOR_NASCEU e o que vem depois."
+)
 
 STRATEGIST_FORMAT = """\
 Responda ESTRITAMENTE em JSON válido:
@@ -116,8 +123,9 @@ class StrategicPlan:
     calls: list[PlannedCall] = field(default_factory=list)
 
 
-def conditions_text() -> str:
-    return "\n".join(f"- {name}: {meaning}" for name, meaning in CONDITIONS.items())
+def conditions_text(death_calls: bool) -> str:
+    names = [name for name in CONDITIONS if death_calls or name != "JOGADOR_MORTO"]
+    return "\n".join(f"- {name}: {CONDITIONS[name]}" for name in names)
 
 
 def parse_plan(raw: str) -> StrategicPlan | None:

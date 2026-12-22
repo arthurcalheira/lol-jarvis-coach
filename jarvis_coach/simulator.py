@@ -168,7 +168,7 @@ def _crowded_minimap() -> tuple[Image.Image, dict[str, Image.Image]]:
     draw = ImageDraw.Draw(mini)
     icons: dict[str, Image.Image] = {}
     # Encostados, mas sem um cobrir o outro: cada um precisa ser identificado (é isso que custa)
-    spots = [(62, 62), (80, 66), (98, 60), (70, 82), (92, 80), (52, 80), (84, 98), (106, 92)]
+    spots = [(56, 56), (82, 62), (108, 52), (66, 84), (94, 88), (40, 80), (78, 110), (120, 78)]
     for i, (x, y) in enumerate(spots):
         icon = Image.new("RGB", (48, 48), tuple(rnd.randrange(20, 230) for _ in range(3)))
         dr = ImageDraw.Draw(icon)
@@ -176,10 +176,10 @@ def _crowded_minimap() -> tuple[Image.Image, dict[str, Image.Image]]:
             px, py = rnd.randrange(40), rnd.randrange(40)
             dr.ellipse([px, py, px + rnd.randrange(8, 24), py + rnd.randrange(8, 24)], fill=tuple(rnd.randrange(256) for _ in range(3)))
         enemy = i < 5
-        draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=(235, 32, 32) if enemy else (40, 120, 235))
-        mask = Image.new("L", (15, 15), 0)
-        ImageDraw.Draw(mask).ellipse([0, 0, 14, 14], fill=255)
-        mini.paste(icon.resize((15, 15), Image.Resampling.BILINEAR), (x - 7, y - 7), mask)
+        draw.ellipse([x - 12, y - 12, x + 12, y + 12], fill=(228, 61, 50) if enemy else (80, 160, 227))
+        mask = Image.new("L", (21, 21), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, 20, 20], fill=255)
+        mini.paste(icon.resize((21, 21), Image.Resampling.BILINEAR), (x - 10, y - 10), mask)
         if enemy:
             icons[f"Inimigo {i + 1}"] = icon
     for i in range(12):
@@ -242,7 +242,6 @@ def run_local_benchmark() -> dict[str, float]:
     tracker = MinimapTracker()
     for name, champ_icon in icons.items():
         tracker.register_enemy_icon(name, champ_icon)
-    tracker.assume_icon_radius(9.5 / crowded.width)  # em jogo ele aprende isso nos primeiros minutos
     t0 = time.perf_counter()
     for _ in range(n_mm):
         tracker.detect_frame(crowded, set(icons), my_team="ORDER")

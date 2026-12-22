@@ -103,6 +103,7 @@ class Config:
 
     # Estrategista: modelo forte pensando no macro em segundo plano (não atrasa nenhuma fala)
     enable_strategist: bool = True
+    death_calls: bool = False  # comentar a morte na tela cinza
     strategist_model: str = "gemini-helium"
     thinking_strategist: str = "HIGH"
     strategist_interval_s: int = 90
@@ -246,6 +247,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         thinking_voice=_env_thinking("GEMINI_THINKING_VOICE", "MINIMAL"),
         thinking_postgame=_env_thinking("GEMINI_THINKING_POSTGAME", "MEDIUM"),
         enable_strategist=_env_bool("ENABLE_STRATEGIST", True),
+        death_calls=_env_bool("DEATH_CALLS", False),
         strategist_model=os.environ.get("STRATEGIST_MODEL", "gemini-helium").strip() or "gemini-helium",
         thinking_strategist=_env_thinking("GEMINI_THINKING_STRATEGIST", "HIGH"),
         strategist_interval_s=_env_int("STRATEGIST_INTERVAL_S", 90, minimum=45),

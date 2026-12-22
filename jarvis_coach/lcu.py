@@ -80,7 +80,7 @@ class DraftSnapshot:
         bans_str = ", ".join(b for b in self.bans if b) or "nenhum"
         return (
             f"CHAMP SELECT (Fase: {self.phase})\n"
-            f"Sua rota: {self.my_role} | Seu pick/hover: {self.my_champion or 'ainda escolhendo'}\n"
+            f"Sua rota NESTA partida: {self.my_role}{'' if self.my_role == 'MID' else ' (NÃO é Mid: fale só dessa rota)'} | Seu pick/hover: {self.my_champion or 'ainda escolhendo'}\n"
             f"Time aliado: {allies_str}\n"
             f"Time inimigo: {enemies_str}\n"
             f"Banimentos: {bans_str}"

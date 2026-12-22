@@ -42,7 +42,7 @@ LANE_PHASE_END_S = 840.0  # 14:00 (ou antes, quando cai a primeira torre do Mid)
 LATE_GAME_START_S = 1560.0  # 26:00
 
 # item_id -> (custo total em ouro, é bota?). Preenchido pelo catálogo do Data Dragon.
-ItemLookup = Callable[[int], "tuple[int, bool] | None"]
+ItemLookup = Callable[[int], "tuple[int, bool, str] | None"]  # custo total, é bota?, nome em português
 
 
 def format_clock(seconds: float) -> str:
@@ -89,6 +89,7 @@ class ItemInfo:
     count: int
     slot: int
     is_boots: bool = False
+    name_pt: str = ""  # o jogo manda o nome na língua do cliente, que pode não ser português
 
 
 @dataclass(frozen=True)
@@ -400,11 +401,11 @@ def _parse_player(raw: dict[str, Any], is_me: bool, item_lookup: ItemLookup | No
         # O `price` da Live API é o custo de COMBINAR a receita (BORK = 725g, não 3200g), então
         # o custo total vem do catálogo oficial sempre que ele já estiver carregado.
         price = int(it.get("price", 0) or 0)
-        is_boots = False
+        is_boots, name_pt = False, ""
         known = item_lookup(item_id) if item_lookup is not None else None
         if known is not None:
             price = max(price, known[0])
-            is_boots = known[1]
+            is_boots, name_pt = known[1], known[2]
         items_list.append(
             ItemInfo(
                 item_id=item_id,
@@ -413,6 +414,7 @@ def _parse_player(raw: dict[str, Any], is_me: bool, item_lookup: ItemLookup | No
                 count=int(it.get("count", 1) or 1),
                 slot=int(it.get("slot", 0) or 0),
                 is_boots=is_boots,
+                name_pt=name_pt,
             )
         )
 

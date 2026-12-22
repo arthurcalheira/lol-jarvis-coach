@@ -17,11 +17,13 @@ from match5 import kill, match, tower  # noqa: E402
 from jarvis_coach import calls  # noqa: E402
 from jarvis_coach.brain import PROACTIVE_TIMEOUT_MS, GeminiBrain, _quota_detail  # noqa: E402
 from jarvis_coach.config import Config  # noqa: E402
+from jarvis_coach.ddragon import DDragonItemMeta  # noqa: E402
 from jarvis_coach.facts import contradiction, crowded, read_base, read_towers, siege, situation  # noqa: E402
 from jarvis_coach.live_api import ItemInfo, parse_allgamedata  # noqa: E402
+from jarvis_coach.mid_knowledge import suggest_next_buy  # noqa: E402
 from jarvis_coach.screen import ScreenCapture  # noqa: E402
 from jarvis_coach.simulator import _build_payload  # noqa: E402
-from jarvis_coach.strategist import PlannedCall, StrategicPlan, Strategist, parse_plan  # noqa: E402
+from jarvis_coach.strategist import PlannedCall, StrategicPlan, Strategist, conditions_text, parse_plan  # noqa: E402
 from jarvis_coach.triggers import CoachTrigger, TriggerEngine  # noqa: E402
 
 
@@ -42,8 +44,8 @@ END = [
 LOST_FIGHT = [kill(20, 1928, "I1", "A2"), kill(21, 1946, "I0", "A3"), kill(22, 1947, "I0", "A4")]
 
 
-def _engine(**seen) -> TriggerEngine:
-    engine = TriggerEngine(Config(gemini_api_key="x", enable_vision=False))
+def _engine(death_calls: bool = False, **seen) -> TriggerEngine:
+    engine = TriggerEngine(Config(gemini_api_key="x", enable_vision=False, death_calls=death_calls))
     engine._match_start_sent = True
     engine.sightings = lambda: seen
     return engine
@@ -119,7 +121,7 @@ class TestDeathAndStrategy(unittest.TestCase):
     LINE = "A Lux te prendeu no rio sem visão: compra Botas de Mercúrio contra ela."
 
     def test_only_analysis_of_this_death_is_spoken(self) -> None:
-        engine = _engine()
+        engine = _engine(death_calls=True)
         before = match(1500)
         engine.evaluate(before)
         stale = StrategicPlan("", "", [PlannedCall("JOGADOR_MORTO", "Compra Espada Longa e limpa o mid quando nascer.")])
@@ -134,6 +136,18 @@ class TestDeathAndStrategy(unittest.TestCase):
         self.assertEqual(spoken.line, self.LINE)
         engine.mark_spoken(1522)
         self.assertIsNone(engine.evaluate(match(1530, {"Eu": 15}, [kill(1, 1509, "I4", "Eu", "I0")])))
+
+    def test_silent_while_dead_by_default(self) -> None:
+        """O jogador pediu para parar de falar depois que ele morre."""
+        engine = _engine()
+        engine.evaluate(match(1500))
+        dead = match(1510, {"Eu": 35}, [kill(1, 1509, "I4", "Eu", "I0")])
+        engine.evaluate(dead)
+        plan = StrategicPlan("", "", [PlannedCall("JOGADOR_MORTO", self.LINE)])
+        engine.strategist.finish(engine.strategist.begin(dead), dead, plan, 1522, 90)
+        self.assertIsNone(engine.evaluate(match(1522, {"Eu": 23}, [kill(1, 1509, "I4", "Eu", "I0")])))
+        self.assertNotIn("JOGADOR_MORTO", conditions_text(False))
+        self.assertIn("JOGADOR_NASCEU", conditions_text(False))
 
     def test_plan_dies_when_the_map_changes(self) -> None:
         strategist = Strategist()
@@ -249,6 +263,73 @@ class TestNamesAndBrain(unittest.TestCase):
             "Compra Faixa de Mercúrio contra o Yasuo.",
         ):
             self.assertEqual(contradiction(good, snap), "", good)
+
+    def test_owned_item_is_recognised_in_a_client_in_english(self) -> None:
+        snap = match(1600)
+        item = ItemInfo(3031, "Infinity Edge", 3400, 1, 0, False, "Gume do Infinito")
+        me = replace(snap.me, items=(item,))
+        snap = replace(snap, me=me)
+        self.assertIn("já tem", contradiction("Vai pro mid e fecha o Gume do Infinito.", snap))
+        self.assertIn("já tem", contradiction("Fecha Infinity Edge.", snap))
+        self.assertIn("INGLÊS", situation(snap))
+        self.assertNotIn("INGLÊS", situation(match(1600)))
+
+    def test_adc_is_not_told_to_buy_boots_the_game_hides(self) -> None:
+        def _adc(t: float):
+            snap = match(t)
+            return replace(snap, me=replace(snap.me, position="ADC"))
+
+        self.assertTrue(contradiction("Compra as Grevas do Berserker agora.", _adc(1600)))
+        self.assertFalse(contradiction("Compra a bota e volta.", _adc(300)))
+        self.assertIn("NÃO é o Mid", situation(_adc(300)))
+        self.assertNotIn("NÃO é o Mid", situation(match(300)))
+
+    def test_adc_is_not_told_to_close_an_assassin_item(self) -> None:
+        def _meta(iid: int, name: str, gold: int, tags: tuple, into: tuple = (), made_of: tuple = ()) -> DDragonItemMeta:
+            return DDragonItemMeta(iid, name, gold, gold, True, into, made_of, tags)
+
+        catalog = {
+            1036: _meta(1036, "Long Sword", 350, ("Damage",), (3142, 6672)),
+            3142: _meta(3142, "Youmuu's Ghostblade", 2800, ("Damage", "ArmorPenetration"), (), (1036,)),
+            6672: _meta(6672, "Kraken Slayer", 2700, ("Damage", "AttackSpeed"), (), (1036,)),
+        }
+        snap = match(620, gold=2500)
+        items = (ItemInfo(1036, "Long Sword", 350, 1, 0),)
+        shop = SimpleNamespace(get_item_meta=catalog.get)
+        adc = replace(snap, me=replace(snap.me, position="ADC", items=items))
+        self.assertIn("Kraken", suggest_next_buy(adc, shop))
+        self.assertNotIn("Youmuu", suggest_next_buy(adc, shop))
+        mid = replace(snap, me=replace(snap.me, items=items))
+        self.assertIn("Youmuu", suggest_next_buy(mid, shop))
+
+    def test_calls_talk_about_the_lane_of_this_match(self) -> None:
+        snap = match(230, gold=300)
+        adc = replace(snap, me=replace(snap.me, position="ADC"))
+        dragon = SimpleNamespace(label="Dragão")
+        grubs = SimpleNamespace(label="Larvas do Vazio")
+        self.assertIn("wave do bot", calls.objective_soon(adc, dragon, 70, ""))
+        self.assertIn("wave do mid", calls.objective_soon(snap, dragon, 70, ""))
+        self.assertEqual(calls.objective_soon(adc, grubs, 70, ""), "")
+
+    def test_winning_push_is_not_called_back_to_defend(self) -> None:
+        """Partida real: 5 contra 2, na base inimiga, e ele mandou voltar para defender."""
+        dead = {"I2": 34, "I3": 36, "I4": 38}
+        fell = [inhib(1, 1688, "Inhib_TChaos_L2_P1_2669080337_0_1073741858"), tower(2, 1772, "Turret_TOrder_L2_P1_1_0_1")]
+        snap = match(1773, dead, fell)
+        self.assertEqual(siege(snap), "")
+        self.assertIn("Entra pelo top com o time e termina", calls.after_fight(snap, ["Barão Nashor"], ""))
+        self.assertEqual(siege(match(1773, {}, fell)), "base")
+
+    def test_dominik_answer_is_not_read_as_amumu_dead(self) -> None:
+        self.assertEqual(contradiction("Lord Dominik contra o Darius. Ao nascer, agrupe.", match(1500)), "")
+        self.assertTrue(contradiction("Espera o Darius nascer.", match(1500)))
+
+    def test_same_recall_advice_is_not_repeated(self) -> None:
+        engine = _engine()
+        engine._recent_lines.append((400.0, "Joga essa wave na torre deles e dá base: fecha Zelo."))
+        snap = match(450)
+        self.assertTrue(engine._pointless(CoachTrigger("CANNON_RECALL_WINDOW", line="Canhão chega em 20 segundos. Dá base."), snap))
+        self.assertFalse(engine._pointless(CoachTrigger("LOW_HP_DANGER", line="20% de vida. Sai da lane e dá base."), snap))
 
     def test_no_baron_call_while_the_open_base_has_a_wave(self) -> None:
         dead = {"I1": 40, "I2": 40}

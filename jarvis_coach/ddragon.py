@@ -17,7 +17,7 @@ import re
 import unicodedata
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
 CHAMPIONS_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/pt_BR/champion.json"
 CHAMPIONS_EN_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/champion.json"
 MAP_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/img/map/map11.png"
+ITEMS_EN_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/item.json"
 ITEMS_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/pt_BR/item.json"
 ICON_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/img/champion/{key}.png"
 
@@ -108,6 +109,56 @@ class DataDragonClient:
         self._slug_to_key: dict[str, str] = dict(SPECIAL_NAME_TO_KEY)
         self._champions_by_slug: dict[str, DDragonChampionMeta] = {}
         self._items_by_id: dict[int, DDragonItemMeta] = {}
+        self._item_names_pt: dict[int, str] = {}
+        self._language_file = cache_dir / "client_language.txt"
+        self.client_in_english = self._saved_language() == "en"
+
+    def _saved_language(self) -> str:
+        try:
+            return self._language_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def learn_client_language(self, items: list[tuple[str, str]]) -> None:
+        """Compara (nome no jogo, nome em português) e passa a usar os nomes que o jogador vê na loja.
+
+        Acessa a rede na primeira vez: chamar fora do loop principal.
+        """
+        known = [(shown, pt) for shown, pt in items if shown and pt]
+        if not known:
+            return
+        # Alguns nomes são iguais nas duas línguas: vale o que a maioria diz.
+        english = 2 * sum(shown.lower() == pt.lower() for shown, pt in known) < len(known)
+        if english != self.client_in_english:
+            self.client_in_english = english
+            try:
+                self._language_file.write_text("en" if english else "pt", encoding="utf-8")
+            except OSError:
+                pass
+            self._rename_items()
+
+    def _rename_items(self) -> None:
+        names = self._english_item_names() if self.client_in_english else self._item_names_pt
+        self._items_by_id = {
+            iid: replace(meta, name=names.get(iid) or meta.name) for iid, meta in self._items_by_id.items()
+        }
+
+    def _english_item_names(self) -> dict[int, str]:
+        version = self.get_latest_version()
+        path = self.cache_dir / f"item_names_en_{version}.json"
+        try:
+            return {int(k): str(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, AttributeError):
+            pass
+        raw = self._fetch_bytes(ITEMS_EN_URL_TMPL.format(version=version)) if version else None
+        try:
+            data = (json.loads(raw.decode("utf-8")) if raw else {}).get("data") or {}
+            names = {int(k): str(v.get("name", "") or "") for k, v in data.items()}
+            if names:
+                path.write_text(json.dumps(names), encoding="utf-8")
+            return names
+        except (OSError, ValueError, AttributeError):
+            return {}
 
     def _fetch_bytes(self, url: str) -> bytes | None:
         req = urllib.request.Request(url, headers={"User-Agent": "lol-jarvis-coach/0.3"})
@@ -282,6 +333,9 @@ class DataDragonClient:
 
         if isinstance(data, dict):
             self._index_items_payload(data)
+            self._item_names_pt = {iid: meta.name for iid, meta in self._items_by_id.items()}
+            if self.client_in_english:
+                self._rename_items()
 
         return self._items_by_id
 
@@ -306,10 +360,10 @@ class DataDragonClient:
     def get_item_meta(self, item_id: int) -> DDragonItemMeta | None:
         return self._items_by_id.get(item_id)
 
-    def item_cost(self, item_id: int) -> tuple[int, bool] | None:
-        """(custo total, é bota?) se o catálogo já estiver em memória; nunca acessa a rede."""
+    def item_cost(self, item_id: int) -> tuple[int, bool, str] | None:
+        """(custo total, é bota?, nome em português) se o catálogo já estiver em memória; nunca acessa a rede."""
         meta = self._items_by_id.get(item_id)
-        return None if meta is None else (meta.total_gold, "Boots" in meta.tags)
+        return None if meta is None else (meta.total_gold, "Boots" in meta.tags, self._item_names_pt.get(item_id, meta.name))
 
     def champion_name_by_id(self, champ_id: int) -> str:
         if champ_id <= 0:

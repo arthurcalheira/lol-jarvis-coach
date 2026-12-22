@@ -100,10 +100,16 @@ def read_base(snap: GameSnapshot, is_ally: bool) -> Base:
     return Base(down, nexus, now - last)
 
 
+def _their_base_is_open(snap: GameSnapshot) -> bool:
+    return bool(read_base(snap, False).inhibs_down or read_towers(snap).open_lane(False))
+
+
 def siege(snap: GameSnapshot, seen: Sightings | None = None) -> str:
     """A base do jogador está sendo atacada AGORA? "nexus" (o jogo pode acabar), "base" ou "" (não)."""
     if not snap.is_summoners_rift or snap.enemies_alive == 0:
         return ""
+    if snap.allies_alive - snap.enemies_alive >= 2 and _their_base_is_open(snap) and not read_base(snap, True).nexus_towers_down:
+        return ""  # dois deles batendo na nossa base enquanto o time termina o jogo: voltar é perder a vitória
     base = read_base(snap, True)
     inside = sum(zone == "BASE_ALIADA" and age <= 5.0 for zone, age in (seen or {}).values())
     if base.nexus_towers_down and (base.last_loss_age_s <= 45.0 or inside):
@@ -141,6 +147,16 @@ def _dead_list(players: tuple[PlayerInfo, ...]) -> str:
     return ", ".join(dead) if dead else "nenhum"
 
 
+def my_lane(snap: GameSnapshot) -> str:
+    """Rota do jogador NESTA partida ("mid", "top", "bot"): ele não joga sempre de Mid."""
+    return {"TOP": "top", "ADC": "bot", "SUP": "bot"}.get(snap.me.position, "mid")
+
+
+def boots_are_hidden(snap: GameSnapshot) -> bool:
+    """A missão de rota do ADC tira a bota dos 6 espaços, e o jogo deixa de listá-la: não dá para dizer que falta."""
+    return snap.me.position == "ADC" and snap.game_time_s >= 600.0 and not any(it.is_boots for it in snap.me.items)
+
+
 def situation(snap: GameSnapshot, seen: Sightings | None = None) -> str:
     """Bloco curto que abre todo prompt: o que é verdade AGORA e o que por isso não faz sentido dizer."""
     me = snap.me
@@ -149,6 +165,14 @@ def situation(snap: GameSnapshot, seen: Sightings | None = None) -> str:
     if under:
         what = "O SEU NEXUS: o jogo pode acabar em segundos" if under == "nexus" else "A SUA BASE"
         lines.append(f"- OS INIMIGOS ESTÃO ATACANDO {what}. Nada mais importa: não fale de objetivo, side, compra ou rotação.")
+    if me.position not in {"MID", ""}:
+        lines.append(
+            f"- NESTA PARTIDA o jogador é {me.position} ({me.champion}, rota: {my_lane(snap)}), NÃO é o Mid. Fale da rota e da função dele."
+        )
+    if any(it.name and it.name_pt and it.name.lower() != it.name_pt.lower() for it in me.items):
+        lines.append("- O cliente do jogador está em INGLÊS: diga nomes de itens e runas em inglês, como ele vê na loja.")
+    if boots_are_hidden(snap):
+        lines.append("- O jogo não lista a bota do ADC nesta fase: ele provavelmente JÁ TEM. Não mande comprar bota.")
     if me.is_dead:
         lines.append(
             f"- O JOGADOR ({me.champion}) ESTÁ MORTO e volta em {int(me.respawn_timer)}s. Fale só do que comprar e do que "
@@ -191,7 +215,7 @@ _ACT_NOW = re.compile(
 )
 _AFTER_RESPAWN = re.compile(r"\b(volt|nasc|renasc|respawn|compr|depois|proxim|enquanto|time|aliad)")
 _DEFEND_BASE = re.compile(r"\b(defend|segur|proteg)\w*\b.{0,30}\b(base|inibidor(es)?|nexus)\b")
-_DEAD_AFTER = r".{0,12}\b(esta morto|esta morta|morto|morta|renasc\w*|nascer|respawn\w*)\b"
+_DEAD_AFTER = r".{0,12}\b(esta morto|esta morta|morto|morta|renasc\w*|(?<!ao )nascer|respawn\w*)\b"
 
 
 def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) -> str:
@@ -241,9 +265,13 @@ def finished_items(snap: GameSnapshot) -> list[str]:
 
 
 def _tells_to_buy_owned(plain: str, snap: GameSnapshot) -> str:
+    if boots_are_hidden(snap) and re.search(rf"{_BUY} (?:botas?|grevas)\b", plain):
+        return "bota (o jogo não lista a do ADC)"
+    # A frase pode vir em português e o cliente estar em inglês: compara com os dois nomes.
+    translated = {it.name: it.name_pt for it in snap.me.items if it.name_pt}
     for item in finished_items(snap):
         full = _plain(item)
-        names = [full]
+        names = [full, _plain(translated.get(item, ""))]
         tail = full.split()[-2:]  # "Rei Destruído" para "Espada do Rei Destruído"
         if len(tail) == 2 and tail[0] not in {"de", "da", "do", "das", "dos"}:
             names.append(" ".join(tail))

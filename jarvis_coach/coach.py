@@ -261,7 +261,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.5 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.6 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -481,6 +481,9 @@ class JarvisCoach:
         self._last_draft_advised_sig = draft.signature
         threading.Thread(target=self._run_draft_advice, args=(draft,), daemon=True).start()
 
+    def _language_note(self) -> str:
+        return "O cliente do jogador está em INGLÊS: diga runas e itens em inglês.\n" if self.ddragon.client_in_english else ""
+
     def _run_draft_advice(self, draft: DraftSnapshot) -> None:
         try:
             self._log("DRAFT", f"Champ Select detectado ({draft.my_role} | {draft.my_champion or 'escolhendo'})")
@@ -494,7 +497,7 @@ class JarvisCoach:
             )
             if self._using_live_voice and self.live_session is not None:
                 self.live_session.prompt_speech(
-                    f"Champ Select atualizado:\n{draft.to_prompt_context()}\n{pool_note}\n"
+                    f"Champ Select atualizado:\n{draft.to_prompt_context()}\n{pool_note}\n{self._language_note()}"
                     "Dê 1 dica curta e prática respeitando a pool do jogador (Irelia se livre; Akali ou Ahri se banida), "
                     "runa/feitiço ou plano dos níveis 1 a 3."
                 )
@@ -726,6 +729,7 @@ class JarvisCoach:
             next_icon_try = 0.0
             calibration_tries = CALIBRATION_TRIES if self.config.minimap_auto_size and snap.is_summoners_rift else 0
             next_calibration = 0.0
+            next_language_check = 0.0
             announced = False
             while self._in_match and not match_stop.is_set() and not self._stop_event.is_set():
                 t0 = time.monotonic()
@@ -739,6 +743,10 @@ class JarvisCoach:
                             announced = True
                             ok = len(enemies) - len(missing)
                             self._log("MINIMAPA", f"Rastreador ativo para {ok}/{len(enemies)} inimigos.")
+                    if t0 >= next_language_check and self._last_snapshot is not None:
+                        next_language_check = t0 + 30.0
+                        players = (*self._last_snapshot.allies, *self._last_snapshot.enemies)
+                        self.ddragon.learn_client_language([(it.name, it.name_pt) for p in players for it in p.items])
                     if is_lol_window_focused(require_focus=self.config.require_lol_focus):
                         # A API já responde na tela de carregamento, onde ainda não há minimapa para medir.
                         if calibration_tries > 0 and t0 >= next_calibration and self._game_now() >= CALIBRATE_FROM_S:

@@ -365,6 +365,9 @@ def has_spell(player: PlayerInfo, *hints: str) -> bool:
     return any(h in joined for h in hints)
 
 
+_ADC_ITEM_TAGS = frozenset({"CriticalStrike", "AttackSpeed", "OnHit", "Boots"})
+
+
 def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None) -> str:
     """Calcula pelo `item.json` da Riot o que você fecha agora ou quanto falta pro próximo spike."""
     gold = int(snap.my_gold)
@@ -387,6 +390,9 @@ def suggest_next_buy(snap: GameSnapshot, ddragon: DataDragonClient | None = None
                 if target is None or not target.purchasable or not target.on_sr or target.total_gold < 1100:
                     continue
                 if target_id in owned_counts:
+                    continue
+                # O mesmo componente serve a builds diferentes: atirador não fecha Youmuu com a Espada Longa.
+                if snap.me.position == "ADC" and not _ADC_ITEM_TAGS.intersection(target.tags):
                     continue
                 # Botas melhoradas a partir de botas já prontas vêm da missão de rota, não da loja.
                 if "Boots" in target.tags and "Boots" in meta.tags and meta.total_gold > 300:

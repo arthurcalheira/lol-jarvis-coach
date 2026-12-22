@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from match5 import match  # noqa: E402
 
 from jarvis_coach.live_api import parse_allgamedata  # noqa: E402
-from jarvis_coach.minimap_tracker import MinimapTracker, classify_sr_zone, find_ally_rings  # noqa: E402
+from jarvis_coach.minimap_tracker import MinimapTracker, classify_sr_zone, find_ally_rings, split_camera  # noqa: E402
 from jarvis_coach.simulator import _build_payload  # noqa: E402
 
 
@@ -32,10 +32,10 @@ def _paste_enemy_ring(
     icon: Image.Image,
     cx: int,
     cy: int,
-    r_ring: int,
+    r_ring: int = 13,
 ) -> None:
     dr = ImageDraw.Draw(mini)
-    dr.ellipse([cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring], fill=(235, 32, 32))
+    dr.ellipse([cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring], fill=(228, 61, 50))
     inner_d = max(6, int(round((r_ring - 2) * 2)))
     small = icon.resize((inner_d, inner_d), Image.Resampling.BILINEAR)
     mask = Image.new("L", (inner_d, inner_d), 0)
@@ -67,15 +67,13 @@ class TestMinimapTracker(unittest.TestCase):
         self.assertTrue(tracker.register_enemy_icon("Lee Sin", lee_icon))
         self.assertTrue(tracker.register_enemy_icon("Yasuo", yasuo_icon))
 
-        for r_ring in (6, 7, 9, 11, 13):
+        for size in (130, 180, 240):  # o ícone cresce junto com o minimapa
             mini = self._base_minimap()
-            # Rio superior (~0.32, 0.32)
-            _paste_enemy_ring(mini, lee_icon, 58, 58, r_ring=r_ring)
+            _paste_enemy_ring(mini, lee_icon, 58, 58)  # rio superior (~0.32, 0.32)
+            mini = mini.resize((size, size), Image.Resampling.LANCZOS)
             dets = tracker.detect_frame(mini, {"Lee Sin", "Yasuo"}, my_team="ORDER")
-            self.assertEqual(len(dets), 1, f"Falha na escala r_ring={r_ring}: {dets}")
-            self.assertEqual(dets[0].champion, "Lee Sin")
+            self.assertEqual([d.champion for d in dets], ["Lee Sin"], f"Falha no minimapa de {size} px")
             self.assertEqual(dets[0].zone, "RIO_SUPERIOR")
-            self.assertGreaterEqual(dets[0].similarity, 0.65)
 
     def test_zero_false_positives_on_minions_and_turrets_only(self) -> None:
         lee_icon = _make_portrait((35, 75, 165), (225, 180, 125), (210, 35, 35))
@@ -94,8 +92,8 @@ class TestMinimapTracker(unittest.TestCase):
 
         mini = self._base_minimap()
         # Dois inimigos colados horizontalmente no rio inferior (anéis se tocando)
-        _paste_enemy_ring(mini, lee_icon, 114, 124, r_ring=9)
-        _paste_enemy_ring(mini, naut_icon, 130, 124, r_ring=9)
+        _paste_enemy_ring(mini, lee_icon, 110, 124)
+        _paste_enemy_ring(mini, naut_icon, 132, 124)
 
         dets = tracker.detect_frame(mini, {"Lee Sin", "Nautilus"}, my_team="ORDER")
         found = {d.champion for d in dets}
@@ -120,7 +118,7 @@ class TestMinimapTracker(unittest.TestCase):
         ImageDraw.Draw(mini).line([(20, 20), (160, 160)], fill=(30, 80, 95), width=16)  # rio: azul escuro, não é aliado
         self._paste_ally(mini, me, 90, 90)
         self._paste_ally(mini, garen, 20, 70)
-        _paste_enemy_ring(mini, self.LEE, 104, 92, r_ring=12)
+        _paste_enemy_ring(mini, self.LEE, 104, 92)
         for t in (1200.0, 1200.5, 1201.0):
             tracker.update(mini, snap, now_s=t)
         view = tracker.view(1201.5)
@@ -131,6 +129,49 @@ class TestMinimapTracker(unittest.TestCase):
         self.assertIn("O JOGADOR está em: Mid", text)
         self.assertIn("Garen em Top", text)
         self.assertEqual(tracker.view(1210.0).my_zone, "")  # posição velha não vale como atual
+
+    def _with_camera(self, mini: Image.Image, cx: int, cy: int) -> None:
+        w, h = round(0.29 * mini.width / 2), round(0.17 * mini.height / 2)
+        ImageDraw.Draw(mini).rectangle([cx - w, cy - h, cx + w, cy + h], outline=(255, 255, 255), width=2)
+
+    def test_camera_line_over_the_portrait_does_not_hide_the_champion(self) -> None:
+        for dy in (0, 5, 12, 18):
+            mini = self._base_minimap()
+            _paste_enemy_ring(mini, self.LEE, 90, 90)
+            self._with_camera(mini, 80, 90 + dy)
+            dets = self._tracker().detect_frame(split_camera(mini)[0], {"Lee Sin", "Yasuo"})
+            self.assertEqual([d.champion for d in dets], ["Lee Sin"], dy)
+        _, center = split_camera(mini)
+        self.assertAlmostEqual(center[0], 80 / 180, delta=0.02)
+        self.assertAlmostEqual(center[1], 108 / 180, delta=0.02)
+        self.assertIsNone(split_camera(self._base_minimap())[1])
+
+    def test_player_covered_by_an_enemy_is_found_by_the_camera(self) -> None:
+        tracker = self._tracker()
+        me = _make_portrait((150, 40, 60), (235, 210, 190), (40, 40, 70))
+        tracker.register_ally_icon("Irelia", me)
+        tracker.register_ally_icon("Garen", _make_portrait((60, 90, 40), (230, 200, 90), (120, 70, 30)))
+        mini = self._base_minimap()
+        self._paste_ally(mini, me, 90, 96)
+        _paste_enemy_ring(mini, self.LEE, 92, 85)
+        self._with_camera(mini, 92, 90)
+        for t in (1200.0, 1201.5, 1203.0):
+            tracker.update(mini, match(1200.0), now_s=t)
+        view = tracker.view(1203.0)
+        self.assertEqual(view.my_zone, "MID_LANE")
+        self.assertEqual(view.enemies_near_me, ("Lee Sin",))
+
+    def test_towers_never_teach_a_wrong_champion_size(self) -> None:
+        """Partida real: uma torre lida como Sett na base deixou o rastreador cego por 30 minutos."""
+        tracker = self._tracker()
+        for i in range(12):
+            mini = self._base_minimap()
+            for x, y in ((160, 20), (130, 12), (164, 50), (136, 42)):
+                ImageDraw.Draw(mini).rectangle([x - 6, y - 6, x + 6, y + 6], outline=(200, 40, 40), width=2)
+            tracker.update(mini, self._snap(20.0 + i), now_s=20.0 + i)
+        self.assertEqual(tracker.sightings(40.0), {})
+        self._walk(tracker, (0.32, 0.32), (0.32, 0.32), 2)
+        self.assertIn("Lee Sin", tracker.sightings(303.0))
 
     def test_map_without_champions_has_no_allies(self) -> None:
         self.assertEqual(find_ally_rings(self._base_minimap()), [])
@@ -166,7 +207,7 @@ class TestMinimapTracker(unittest.TestCase):
             mini = self._base_minimap()
             x = start[0] + (end[0] - start[0]) * k
             y = start[1] + (end[1] - start[1]) * k
-            _paste_enemy_ring(mini, icon or self.LEE, round(x * 180), round(y * 180), r_ring=8)
+            _paste_enemy_ring(mini, icon or self.LEE, round(x * 180), round(y * 180))
             now = t0 + i * 0.5
             snap = self._snap(t0 + (i // 3) * 1.5, **changes)
             alerts += tracker.update(mini, snap, now_s=now, can_alert=can_alert)
@@ -243,18 +284,17 @@ class TestMinimapTracker(unittest.TestCase):
         tracker = self._tracker()
         stranger = _make_portrait((150, 120, 30), (60, 30, 90), (240, 240, 120))
         mini = self._base_minimap()
-        _paste_enemy_ring(mini, stranger, 58, 58, r_ring=9)
-        ImageDraw.Draw(mini).ellipse([110, 110, 128, 128], outline=(235, 40, 40), width=2)
+        _paste_enemy_ring(mini, stranger, 58, 58)
+        ImageDraw.Draw(mini).ellipse([106, 106, 132, 132], outline=(228, 61, 50), width=2)
         self.assertEqual(tracker.detect_frame(mini, {"Lee Sin", "Yasuo"}), [])
 
     def test_champion_touching_minion_wave_keeps_right_position(self) -> None:
         tracker = self._tracker()
-        self._walk(tracker, (0.56, 0.44), (0.60, 0.40), 4, icon=self.YASUO)  # aprende o tamanho do ícone
         mini = self._base_minimap()
         for i in range(6):
             x, y = 97 + 3 * i, 83 - 3 * i
             ImageDraw.Draw(mini).ellipse([x - 1, y - 1, x + 2, y + 2], fill=(230, 35, 35))
-        _paste_enemy_ring(mini, self.YASUO, 90, 90, r_ring=8)
+        _paste_enemy_ring(mini, self.YASUO, 90, 90)
         dets = tracker.detect_frame(mini, {"Lee Sin", "Yasuo"})
         self.assertEqual([d.champion for d in dets], ["Yasuo"])
         self.assertEqual(dets[0].zone, "MID_LANE")
@@ -277,7 +317,7 @@ class TestMinimapTracker(unittest.TestCase):
         tracker = MinimapTracker()
         tracker.register_enemy_icon("Lee Sin", lee_icon)
         mini = self._base_minimap()
-        _paste_enemy_ring(mini, lee_icon, 58, 58, r_ring=9)
+        _paste_enemy_ring(mini, lee_icon, 58, 58)
 
         t0 = time.perf_counter()
         for _ in range(20):

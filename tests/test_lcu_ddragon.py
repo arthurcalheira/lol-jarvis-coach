@@ -18,6 +18,30 @@ class TestLcuAndDataDragon(unittest.TestCase):
         self.assertEqual(normalize_champ_slug("game_character_displayname_MonkeyKing"), "monkeyking")
         self.assertEqual(normalize_champ_slug("Bardo"), "bardo")
 
+    def test_item_names_follow_the_language_of_the_client(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            (cache / "version.txt").write_text("16.24.1", encoding="utf-8")
+            items = {"3031": ("Gume do Infinito", "Infinity Edge"), "3086": ("Zelo", "Zeal")}
+            payload = {k: {"name": pt, "gold": {"total": 3000}} for k, (pt, _) in items.items()}
+            (cache / "items_16.24.1.json").write_text(json.dumps({"data": payload}), encoding="utf-8")
+            names = {k: en for k, (_, en) in items.items()}
+            (cache / "item_names_en_16.24.1.json").write_text(json.dumps(names), encoding="utf-8")
+
+            client = DataDragonClient(cache_dir=cache)
+            client._fetch_bytes = lambda _url: None  # type: ignore[method-assign]
+            client.load_item_catalog()
+            client.learn_client_language([("Gume do Infinito", "Gume do Infinito")])
+            self.assertEqual(client.get_item_meta(3086).name, "Zelo")
+            client.learn_client_language([("Infinity Edge", "Gume do Infinito")])
+            self.assertEqual(client.get_item_meta(3086).name, "Zeal")
+            self.assertEqual(client.item_cost(3086), (3000, False, "Zelo"))
+
+            again = DataDragonClient(cache_dir=cache)  # a próxima partida já começa sabendo
+            again._fetch_bytes = lambda _url: None  # type: ignore[method-assign]
+            again.load_item_catalog()
+            self.assertEqual(again.get_item_meta(3031).name, "Infinity Edge")
+
     def test_ddragon_disk_cache_pt_br_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)

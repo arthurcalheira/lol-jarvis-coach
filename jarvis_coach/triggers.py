@@ -249,7 +249,7 @@ class TriggerEngine:
         "_opponent_down_used", "_jungler_down_used", "_last_map_call_s", "_last_siege_call_s",
     )
     ITEM_SPIKE_TTL_S = 45.0
-    STRATEGY_GAP_S = 40.0
+    STRATEGY_GAP_S = 60.0
     REPEAT_WINDOW_S = 120.0
     GOAL_LOCK_S = 45.0
 
@@ -344,6 +344,9 @@ class TriggerEngine:
             return True
         if contradiction(trigger.line, snap, seen) or crowded(trigger.line, snap, seen):
             return True
+        if trigger.kind in _RECALL_KINDS and _RECALL in trigger.line.lower():
+            if any(_RECALL in line.lower() for _, line in recent):
+                return True  # já mandei dar base há pouco: ele ouviu
         last_goal = next((_goal(line) for t, line in reversed(recent) if now_s - t <= self.GOAL_LOCK_S and _goal(line)), "")
         return trigger.kind in {"STRATEGY", "OBJECTIVE_SOON"} and bool(goal and last_goal) and goal != last_goal
 
@@ -377,8 +380,9 @@ class TriggerEngine:
             self._last_siege_call_s = now_s
             return _call("BASE_UNDER_ATTACK", calls.base_attacked(snap, under))
         if snap.me.is_dead:
-            # Nada de frase pronta na tela cinza: só a análise feita depois desta morte.
-            return self._strategic(snap) if is_sr and not self._spoken_since_death else None
+            # Morto, o padrão é silêncio (pedido do jogador). Com DEATH_CALLS, só a análise feita depois desta morte.
+            speak = self.config.death_calls and is_sr and not self._spoken_since_death
+            return self._strategic(snap) if speak else None
         if self.combat.in_combat(now_s):
             # Exceções à calmaria: a morte do oponente de rota e a luta que já acabou.
             # São janelas curtas; esperar o silêncio completo faria a call chegar atrasada.
@@ -391,7 +395,7 @@ class TriggerEngine:
             return CoachTrigger(
                 kind="MATCH_START",
                 reason=(
-                    "Início de partida. Dê um plano cirúrgico em 2 frases para o Mid, específico deste confronto: "
+                    "Início de partida. Dê um plano cirúrgico em 2 frases para a rota do jogador, específico deste confronto: "
                     "quem ganha a corrida do nível 2 e do 3, em qual habilidade do oponente entrar ou recuar, "
                     "e de que lado o jungler inimigo tende a vir."
                 ),
@@ -737,7 +741,7 @@ class TriggerEngine:
         return CoachTrigger(
             kind="WAVE_CHECK",
             reason=(
-                "Leia a wave do Mid comparando os 2 quadros. Só fale se conseguir dizer as três coisas: de quem é a wave "
+                "Leia a wave da rota do jogador comparando os 2 quadros. Só fale se conseguir dizer as três coisas: de quem é a wave "
                 "maior ou para onde ela anda, o que fazer com ela agora, e por que nesta situação (vida, ouro, nível, "
                 "jungler visto). Se não enxergar os minions com clareza ou a wave estiver neutra, fique em silêncio."
             ),
@@ -745,6 +749,8 @@ class TriggerEngine:
         )
 
 
+_RECALL = "dá base"
+_RECALL_KINDS = frozenset({"STRATEGY", "CANNON_RECALL_WINDOW", "HIGH_GOLD_RECALL", "OBJECTIVE_SOON"})
 _GOALS = ("Barão", "Ancião", "Dragão", "Arauto", "Larvas", "Nexus")
 
 
