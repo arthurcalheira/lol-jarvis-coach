@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-import time
 import math
+import sys
+import time
 import unittest
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from jarvis_coach.live_api import parse_allgamedata
-from jarvis_coach.minimap_tracker import MinimapTracker, classify_sr_zone
-from jarvis_coach.simulator import _build_payload
+sys.path.insert(0, str(Path(__file__).parent))
+
+from match5 import match  # noqa: E402
+
+from jarvis_coach.live_api import parse_allgamedata  # noqa: E402
+from jarvis_coach.minimap_tracker import MinimapTracker, classify_sr_zone, find_ally_rings  # noqa: E402
+from jarvis_coach.simulator import _build_payload  # noqa: E402
 
 
 def _make_portrait(base_rgb: tuple[int, int, int], accent_rgb: tuple[int, int, int], stripe_rgb: tuple[int, int, int]) -> Image.Image:
@@ -94,6 +100,40 @@ class TestMinimapTracker(unittest.TestCase):
         dets = tracker.detect_frame(mini, {"Lee Sin", "Nautilus"}, my_team="ORDER")
         found = {d.champion for d in dets}
         self.assertEqual(found, {"Lee Sin", "Nautilus"})
+
+    def _paste_ally(self, mini: Image.Image, icon: Image.Image, cx: int, cy: int) -> None:
+        """Como na tela real: retrato com um anel azul de 1 px, raio 12 num mapa de 162."""
+        ImageDraw.Draw(mini).ellipse([cx - 13, cy - 13, cx + 13, cy + 13], fill=(80, 160, 227))
+        small = icon.resize((23, 23), Image.Resampling.BILINEAR)
+        mask = Image.new("L", (23, 23), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, 22, 22], fill=255)
+        mini.paste(small, (cx - 11, cy - 11), mask)
+
+    def test_player_and_allies_are_located(self) -> None:
+        tracker = self._tracker()
+        me = _make_portrait((150, 40, 60), (235, 210, 190), (40, 40, 70))
+        garen = _make_portrait((60, 90, 40), (230, 200, 90), (120, 70, 30))
+        tracker.register_ally_icon("Irelia", me)
+        tracker.register_ally_icon("Garen", garen)
+        snap = match(1200.0)
+        mini = self._base_minimap()
+        ImageDraw.Draw(mini).line([(20, 20), (160, 160)], fill=(30, 80, 95), width=16)  # rio: azul escuro, não é aliado
+        self._paste_ally(mini, me, 90, 90)
+        self._paste_ally(mini, garen, 20, 70)
+        _paste_enemy_ring(mini, self.LEE, 104, 92, r_ring=12)
+        for t in (1200.0, 1200.5, 1201.0):
+            tracker.update(mini, snap, now_s=t)
+        view = tracker.view(1201.5)
+        self.assertEqual(view.my_zone, "MID_LANE")
+        self.assertEqual(view.allies["Garen"][0], "TOP_LANE")
+        self.assertEqual(view.enemies_near_me, ("Lee Sin",))
+        text = tracker.format_map_memory(1201.5)
+        self.assertIn("O JOGADOR está em: Mid", text)
+        self.assertIn("Garen em Top", text)
+        self.assertEqual(tracker.view(1210.0).my_zone, "")  # posição velha não vale como atual
+
+    def test_map_without_champions_has_no_allies(self) -> None:
+        self.assertEqual(find_ally_rings(self._base_minimap()), [])
 
     # ------------------------------------------------------------------
     # Direção do movimento e alertas

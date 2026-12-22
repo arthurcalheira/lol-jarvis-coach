@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,10 +14,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from match5 import kill, match, tower  # noqa: E402
 
+from jarvis_coach import calls  # noqa: E402
 from jarvis_coach.brain import PROACTIVE_TIMEOUT_MS, GeminiBrain, _quota_detail  # noqa: E402
 from jarvis_coach.config import Config  # noqa: E402
 from jarvis_coach.facts import contradiction, crowded, read_base, read_towers, siege, situation  # noqa: E402
-from jarvis_coach.live_api import parse_allgamedata  # noqa: E402
+from jarvis_coach.live_api import ItemInfo, parse_allgamedata  # noqa: E402
 from jarvis_coach.screen import ScreenCapture  # noqa: E402
 from jarvis_coach.simulator import _build_payload  # noqa: E402
 from jarvis_coach.strategist import PlannedCall, StrategicPlan, Strategist, parse_plan  # noqa: E402
@@ -202,15 +204,58 @@ class TestNamesAndBrain(unittest.TestCase):
 
     def test_glance_blocks_what_the_screen_contradicts(self) -> None:
         capture = ScreenCapture(lane_jpeg=b"tela", minimap_jpeg=b"mapa", src_width=1, src_height=1)
-        view = {"onde_esta_o_jogador": "mid", "em_luta": False, "inimigos_no_destino": 4, "faz_sentido": False, "motivo": "quatro inimigos no mid"}
-        brain, requests = self._brain(view)
-        self.assertEqual(brain.glance("Limpa o mid.", match(1500), "", capture), "quatro inimigos no mid")
+        for problem, blocked in (("lutando", True), ("ja_esta_fazendo", True), ("nenhum", False)):
+            brain, requests = self._brain({"o_que_vejo": "mid", "problema": problem})
+            self.assertEqual(bool(brain.glance("Limpa o mid.", match(1500), "", capture)), blocked)
         self.assertEqual(requests[0]["model"], "claude-haiku-5-5")
         self.assertLess(brain.claude.spent_usd, 0.001)
-        brain, _ = self._brain({**view, "faz_sentido": True})
-        self.assertEqual(brain.glance("Limpa o mid.", match(1500), "", capture), "")
-        brain, _ = self._brain({**view, "faz_sentido": True, "em_luta": True})
-        self.assertTrue(brain.glance("Limpa o mid.", match(1500), "", capture))
+
+    def test_report_uses_claude_when_gemini_quota_is_over(self) -> None:
+        brain, _ = self._brain(
+            {"resumo_voz": "Boa.", "o_que_foi_bem": ["Farm"], "o_que_melhorar": ["Mortes"], "foco_proxima_partida": "Sair depois do abate"}
+        )
+        brain._build_parts = lambda *a, **k: []  # type: ignore[method-assign]
+
+        def _no_quota(*_a, **_k):
+            raise RuntimeError("429")
+
+        brain._generate = _no_quota  # type: ignore[method-assign]
+        spoken, report = brain.generate_postgame_report(match(1900), [], "")
+        self.assertEqual(spoken, "Boa.")
+        self.assertIn("Sair depois do abate", report)
+        brain.claude._key = ""
+        with self.assertRaises(RuntimeError):
+            brain.generate_postgame_report(match(1900), [], "")
+
+    def test_never_tells_to_buy_what_the_player_already_has(self) -> None:
+        def _item(item_id: int, name: str, price: int, slot: int, boots: bool = False) -> ItemInfo:
+            return ItemInfo(item_id, name, price, 1, slot, boots)
+
+        snap = match(1400)
+        items = (
+            _item(6333, "Dança da Morte", 3300, 0),
+            _item(3153, "Espada do Rei Destruído", 3200, 1),
+            _item(3111, "Passos de Mercúrio", 1250, 2, True),
+            _item(1036, "Espada Longa", 350, 3),
+        )
+        me = replace(snap.me, items=items)
+        snap = replace(snap, me=me, allies=tuple(me if p.is_me else p for p in snap.allies))
+        for bad in ("Fecha Dança da Morte agora.", "Feche a Dança da Morte logo.", "Volta e termina o Rei Destruído."):
+            self.assertIn("já tem", contradiction(bad, snap), bad)
+        for good in (
+            "Fecha o Anjo Guardião.",
+            "Com Dança da Morte você aguenta a troca no mid.",
+            "Pega Espada Longa e volta.",
+            "Compra Faixa de Mercúrio contra o Yasuo.",
+        ):
+            self.assertEqual(contradiction(good, snap), "", good)
+
+    def test_no_baron_call_while_the_open_base_has_a_wave(self) -> None:
+        dead = {"I1": 40, "I2": 40}
+        fell = [tower(1, 1582, "Turret_TOrder_L1_P1_1209122387_0_1073741875")]
+        self.assertIn("base", calls.after_fight(match(1606, dead, fell), ["Barão Nashor"], ""))
+        self.assertIn("Barão agora", calls.after_fight(match(1700, dead, fell), ["Barão Nashor"], ""))
+        self.assertNotIn("Barão agora", calls.after_fight(match(1700, dead, fell, hp=0.41), ["Barão Nashor"], ""))
 
     def test_glance_failure_does_not_mute_jarvis(self) -> None:
         brain, _ = self._brain({})

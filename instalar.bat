@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   Instalador - LoL Jarvis Coach v4.4 (Windows 11)
+echo   Instalador - LoL Jarvis Coach v4.5 (Windows 11)
 echo ========================================================
 echo.
 

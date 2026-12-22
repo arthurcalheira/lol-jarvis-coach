@@ -1,10 +1,10 @@
-# LoL Jarvis Coach v4.4
+# LoL Jarvis Coach v4.5
 
 Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvis do Homem de Ferro** com leitura tática de **Mid Lane Challenger** — projetado para rodar no **Windows 11 sem placa de vídeo dedicada (720p a 60 FPS)** usando pouca CPU e RAM e **custo R$ 0** no Free Tier do Google AI Studio.
 
 ---
 
-## O que o Jarvis v4.4 faz por você
+## O que o Jarvis v4.5 faz por você
 
 - **Voz natural de estúdio com jargões de LoL BR (`gemini-live-1` GA + `gemini-3.8-flash-lite-tts` — R$ 0):**
   - No modo Live (`~0,4s` TTFA), usa a voz **`Orus`** (ou qualquer uma das **107 vozes nativas `pt-BR`** via `--list-voices`) com **barge-in real (<10 ms)** e vocabulário customizado de LoL BR para entender e pronunciar termos como *wave, slow push, freeze, gank, ward, roam, spike, BORK, Cetro Vampírico* com naturalidade de Discord.
@@ -14,7 +14,7 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
 - **Inteligência Mid Lane Challenger + Riot Data Dragon ao vivo (PT-BR):**
   - Baixa e cacheia automaticamente `pt_BR/champion.json` e `pt_BR/item.json` do patch atual da Riot (cobre todos os 170+ campeões e clientes em português como *Bardo*, *Nunu e Willump*).
   - Calcula o **relógio exato de waves e Waves de Canhão (Season 2026)**, janela do **1º gank (02:20–02:55)**, alerta imediato quando o **Mid inimigo bate nível 6 antes de você**, **próximo item / ouro exato que falta** baseado nos componentes do seu inventário, contra-itemização (RM/Armadura/anti-cura) e **troca Mid → Side lane** quando cai a primeira torre do Bot.
-- **Olha a tela antes de falar (com chave do Claude):** antes de cada call de macro, um modelo rápido confere na sua tela se ela faz sentido naquele instante: se você está em luta, se há inimigos onde a frase manda ir, se a base está sendo atacada. Se não fizer, ele fica quieto e anota o motivo no log.
+- **Olha a tela antes de falar (com chave do Claude):** se há inimigo perto de você na hora de uma call de macro, um modelo rápido olha a tela e diz se você está lutando ou já fazendo aquilo. Se estiver, ele fica quieto e anota no log. Sem inimigo perto, a call sai na hora.
 - **Base e Nexus primeiro:** com inimigos na sua base, nenhum outro assunto é falado.
 - **Morte sem frase pronta:** ao morrer, a IA analisa aquela morte enquanto a tela está cinza. Se não der tempo, ele não fala.
 - **Calls prontas, sem IA no meio:** luta ganha ou perdida, objetivo, item do inimigo, ouro parado e janela de objetivo saem de frases montadas com os números exatos do jogo. São ditas na hora e não têm como trocar quem morreu ou qual torre está de pé.
@@ -25,7 +25,7 @@ Seu **coach pessoal de League of Legends por voz em tempo real**, estilo **Jarvi
 - **Memória da partida inteira:** quem te matou e quantas vezes, lutas ganhas e perdidas, objetivos, torres, itens fechados, onde o jungler foi visto e o que vocês conversaram. Se a conexão cair ou o Jarvis for reiniciado, os acontecimentos voltam sozinhos. Pode perguntar: *"quantas vezes o Yasuo me matou?"*
 - **Sabe em que fase o jogo está:** freeze, recall de canhão e nível 6 só existem na fase de rotas. Depois da 1ª torre do Mid (ou dos 14 min) as calls viram macro: agrupar, disputar ou ceder objetivo, side lane, death timers.
 - **Cala a boca na teamfight:** detecta luta pelos abates e pela sua vida caindo, segura os avisos e comenta depois. Só um gank chegando passa.
-- **Rastreador do minimapa a 2 fotos por segundo:** só diz que alguém está *vindo pro Mid* quando a distância realmente cai em vários quadros seguidos, só diz *Mid livre* quando seu oponente está morto, e fica quieto quando não tem certeza de quem é. Descobre sozinho o tamanho e o lado do minimapa.
+- **Rastreador do minimapa a 2 fotos por segundo:** só diz que alguém está *vindo pro Mid* quando a distância realmente cai em vários quadros seguidos, só diz *Mid livre* quando seu oponente está morto, e fica quieto quando não tem certeza de quem é. Descobre sozinho o tamanho e o lado do minimapa. Também acha **você e seus aliados** (borda azul), então sabe se você está no meio de uma luta mesmo antes de levar dano.
 - **Visão 720p nítida com suporte automático a 2 monitores:** detecta e trava automaticamente a captura na **área útil exata da janela do LoL** (ou no **Monitor Principal `(0, 0)`** quando o jogo não está aberto) — nunca mistura o segundo monitor nem corta o minimapa errado, mesmo com escala 125%/150% do Windows 11. Compara 2 quadros (1,2s de intervalo) para enxergar a direção real dos minions (*puxar, slow push, crashar ou freezar*).
 - **Personalizado para sua pool (Mono Irelia Mid + reservas Akali / Ahri):** configurado por padrão (`MAIN_CHAMPION=Irelia`, `BACKUP_CHAMPIONS=Akali,Ahri`). No Champ Select, se a Irelia for banida ou pega pelo inimigo, o Jarvis escolhe entre **Akali** e **Ahri** conforme a comp inimiga; dentro do jogo, calibra cada call para 4 stacks de passiva, corrida do nível 2, freeze pra pista longa de Q, 1º recall de **900g (Cetro Vampírico)** e spike de **BORK** na Irelia (ou playbooks próprios de Akali e Ahri).
 - **Coach de Champ Select automático (LCU somente leitura):** detecta o draft automaticamente, dá dica de pick/runa/feitiço e prepara um **dossiê pré-jogo** para a partida.

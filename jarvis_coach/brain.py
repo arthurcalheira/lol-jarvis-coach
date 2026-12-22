@@ -140,31 +140,40 @@ DECISION_SCHEMA = {
     "required": ["falar", "prioridade", "fala"],
     "additionalProperties": False,
 }
+REPORT_TOKENS = 4000
+_TEXT_LIST = {"type": "array", "items": {"type": "string"}}
+REPORT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "resumo_voz": {"type": "string"},
+        "o_que_foi_bem": _TEXT_LIST,
+        "o_que_melhorar": _TEXT_LIST,
+        "foco_proxima_partida": {"type": "string"},
+    },
+    "required": ["resumo_voz", "o_que_foi_bem", "o_que_melhorar", "foco_proxima_partida"],
+    "additionalProperties": False,
+}
 GLANCE_SCHEMA = {
     "type": "object",
     "properties": {
-        "onde_esta_o_jogador": {"type": "string"},
-        "em_luta": {"type": "boolean"},
-        "inimigos_no_destino": {"type": "integer"},
-        "faz_sentido": {"type": "boolean"},
-        "motivo": {"type": "string"},
+        "o_que_vejo": {"type": "string"},
+        "problema": {"type": "string", "enum": ["nenhum", "lutando", "ja_esta_fazendo"]},
     },
-    "required": ["onde_esta_o_jogador", "em_luta", "inimigos_no_destino", "faz_sentido", "motivo"],
+    "required": ["o_que_vejo", "problema"],
     "additionalProperties": False,
 }
+GLANCE_TIMEOUT_S = 4.0  # mais que isso e a call já passou da hora
 GLANCE_SYSTEM = """\
-Você confere, olhando a tela e o minimapa de League of Legends, se uma frase de coach faz sentido NESTE instante. \
-O jogador joga de {champion}. A imagem 1 é a tela dele; a imagem 2 é o minimapa ampliado (borda vermelha = inimigo).
+Você olha um quadro de League of Legends e diz o que o jogador, de {champion}, está fazendo NESTE instante. A imagem 1 é a \
+tela dele (ele fica perto do centro); a imagem 2 é o minimapa ampliado (borda vermelha = inimigo, borda azul = aliado).
 
-Responda faz_sentido = false se qualquer uma for verdade:
-- O jogador está no meio de uma luta, sendo perseguido ou perseguindo alguém.
-- A frase manda ir ou limpar um lugar onde há dois ou mais inimigos, ou onde ele chegaria sozinho contra eles.
-- A frase manda fazer algo com o time, e o time está longe ou ocupado com outra coisa.
-- Há inimigos na base dele e a frase fala de outra coisa.
-- A frase manda fazer o que ele já está fazendo, ou o que acabou de acontecer.
-- A tela contradiz a frase (feitiço em recarga, vida baixa, alguém citado como morto que está vivo).
-Se a imagem não mostra a partida (loja aberta, placar, tela preta), julgue só pelos dados. Na dúvida real, false: ficar \
-quieto é melhor que dar uma call errada. Escreva o motivo em até 12 palavras."""
+Há um inimigo por perto. Escolha "problema":
+- "lutando": campeões trocando dano de verdade com o jogador, fuga ou perseguição. Farmar minion com o oponente do outro \
+lado da wave NÃO é luta; efeito de habilidade em minion também não.
+- "ja_esta_fazendo": ele já está fazendo exatamente o que a frase manda.
+- "nenhum": o resto, inclusive quando não dá para ter certeza.
+Quem está vivo, morto e onde está cada um vem nos dados, que são exatos: não julgue a frase por isso. \
+Em "o_que_vejo", até 12 palavras."""
 STRATEGIST_TIMEOUT_MS = 50_000
 MAX_COOLDOWN_S = 900.0
 
@@ -603,7 +612,9 @@ class GeminiBrain:
 
         return types.Part.from_text(text=text)
 
-    def _claude_quick(self, system: str, prompt: str, schema: dict[str, Any], capture: ScreenCapture | None) -> str:
+    def _claude_quick(
+        self, system: str, prompt: str, schema: dict[str, Any], capture: ScreenCapture | None, timeout_s: float = FAST_TIMEOUT_S
+    ) -> str:
         """Pergunta rápida ao modelo barato do Claude ("" se não há chave ou se ele falhou)."""
         model = self.config.claude_fast_model
         if not self.claude.available(model, FAST_TOKENS):
@@ -615,29 +626,31 @@ class GeminiBrain:
                 prompt = f"Imagem 1: {capture.frame_gap_s:.1f}s atrás. Imagem 2: agora. Imagem 3: minimapa.\n\n{prompt}"
         try:
             return self.claude.ask_json(
-                system, prompt, schema, images, model=model, effort="low", max_tokens=FAST_TOKENS, timeout_s=FAST_TIMEOUT_S
+                system, prompt, schema, images, model=model, effort="low", max_tokens=FAST_TOKENS, timeout_s=timeout_s
             )
         except ClaudeError as exc:
             self.on_log(f"Claude rápido: {exc}")
             return ""
 
     def glance(self, line: str, snapshot: GameSnapshot, facts: str, capture: ScreenCapture | None) -> str:
-        """Olha a tela antes de uma call de macro. Devolve o motivo para NÃO falar, ou "" se pode."""
+        """Olha a tela antes de uma call de macro. Devolve o motivo para NÃO falar, ou "" se pode.
+
+        Só pergunta o que a imagem mostra e os dados não: se ele está lutando ou já fazendo aquilo. Quando o
+        modelo podia julgar a frase inteira, barrou 23 de 23 calls numa partida, quase sempre por engano.
+        """
         if capture is None:
             return ""
         system = GLANCE_SYSTEM.format(champion=snapshot.me.champion)
-        raw = self._claude_quick(system, f'{facts}\n\nFRASE A CONFERIR: "{line}"', GLANCE_SCHEMA, capture)
+        raw = self._claude_quick(system, f'{facts}\n\nFRASE: "{line}"', GLANCE_SCHEMA, capture, GLANCE_TIMEOUT_S)
         try:
             seen = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
             return ""
         if not isinstance(seen, dict) or not seen:
             return ""
-        verdict = "ok" if seen.get("faz_sentido") else "barrada"
-        self.on_log(f"Olhei a tela ({seen.get('onde_esta_o_jogador', '?')}): {verdict}. {seen.get('motivo', '')}")
-        if seen.get("faz_sentido") and not seen.get("em_luta"):
-            return ""
-        return str(seen.get("motivo") or "a tela não combina com a frase")
+        problem = str(seen.get("problema") or "nenhum")
+        self.on_log(f"Olhei a tela ({problem}): {seen.get('o_que_vejo', '')}")
+        return {"lutando": "o jogador está lutando", "ja_esta_fazendo": "ele já está fazendo isso"}.get(problem, "")
 
     def strategic_plan(
         self, context: str, capture: ScreenCapture | None = None, only_claude: bool = False
@@ -784,6 +797,18 @@ class GeminiBrain:
         parts = self._build_parts(prompt)
         return self._generate(parts, thinking_level=self.config.thinking_proactive, json_mode=False)
 
+    def _claude_report(self, prompt: str) -> str:
+        model = self.config.claude_fast_model
+        if not self.claude.available(model, REPORT_TOKENS):
+            return ""
+        try:
+            return self.claude.ask_json(
+                self._system_prompt, prompt, REPORT_SCHEMA, [], model=model, effort="medium", max_tokens=REPORT_TOKENS
+            )
+        except ClaudeError as exc:
+            self.on_log(f"Claude: {exc}")
+            return ""
+
     def generate_postgame_report(
         self,
         final_snapshot: GameSnapshot,
@@ -808,7 +833,16 @@ class GeminiBrain:
             '}'
         )
         parts = self._build_parts(prompt)
-        raw = self._generate(parts, thinking_level=self.config.thinking_postgame, json_mode=True, timeout_ms=POSTGAME_TIMEOUT_MS)
+        try:
+            raw = self._generate(
+                parts, thinking_level=self.config.thinking_postgame, json_mode=True, timeout_ms=POSTGAME_TIMEOUT_MS
+            )
+        except Exception as exc:
+            # A cota grátis do Gemini é diária e costuma acabar no meio da noite de jogo.
+            raw = self._claude_report(prompt)
+            if not raw:
+                raise
+            self.on_log(f"Relatório feito pelo Claude: o Gemini não respondeu ({type(exc).__name__}).")
 
         cleaned = raw.strip()
         if cleaned.startswith("```"):

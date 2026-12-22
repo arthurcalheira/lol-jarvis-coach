@@ -60,7 +60,9 @@ desta partida (cite campeão, rota, torre ou objetivo). Exemplo do nível espera
 chama o Viego e leva a torre do bot."
 - Proibido conselho que serviria para qualquer partida ("tenha cuidado", "farme bem", "jogue safe", "agrupem").
 - Se o jogador está morto: diga em JOGADOR_MORTO o que causou ESTA morte (veja quem matou, com quem, onde e com que \
-vida ele estava) e o que fazer diferente por causa dela, ou o que comprar contra quem o matou. Nada que serviria para outra morte.
+vida ele estava) e o que fazer diferente por causa dela, ou o que comprar contra quem o matou. Nada que serviria para outra morte. \
+Fale do erro no passado ("ficou depois do abate"), nunca como ordem para agora ("sai antes do Teemo chegar"): ele está na tela cinza.
+- Não mande comprar item que já está em "Seus itens".
 - Olhe o minimapa e a tela antes de mandar o jogador a algum lugar: não mande para onde há inimigos, nem sozinho para onde \
 não há aliado. Não mande sair da base com inimigos dentro dela.
 - Não conte com o Teleporte: não dá para saber se está pronto. Não o cite.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -15,7 +16,7 @@ from .config import Config
 from .live_api import parse_allgamedata
 from .match_memory import MatchMemory
 from .mid_knowledge import analyze_matchup_and_threats
-from .minimap_tracker import MinimapTracker
+from .minimap_tracker import ALLY_EVERY_S, MinimapTracker
 from .prompts import build_match_context
 from .screen import crop_and_encode
 from .team_read import TeamReader
@@ -186,6 +187,19 @@ def _crowded_minimap() -> tuple[Image.Image, dict[str, Image.Image]]:
     return mini, icons
 
 
+def _allies_minimap() -> tuple[Image.Image, dict[str, Image.Image]]:
+    """O time do jogador espalhado pelo mapa, com o anel azul no tamanho medido em tela real."""
+    _, faces = _crowded_minimap()
+    mini = Image.new("RGB", (162, 162), (24, 34, 28))
+    draw = ImageDraw.Draw(mini)
+    mask = Image.new("L", (23, 23), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, 22, 22], fill=255)
+    for (x, y), face in zip([(80, 80), (30, 40), (50, 110), (100, 146), (130, 138)], faces.values()):
+        draw.ellipse([x - 13, y - 13, x + 13, y + 13], fill=(80, 160, 227))
+        mini.paste(face.resize((23, 23), Image.Resampling.BILINEAR), (x - 11, y - 11), mask)
+    return mini, faces
+
+
 def run_local_benchmark() -> dict[str, float]:
     """Mede o custo real de CPU local (ms/operação) no seu PC sem precisar de API nem LoL."""
     # 1. Benchmark de compressão 720p (2 quadros + minimapa)
@@ -234,6 +248,16 @@ def run_local_benchmark() -> dict[str, float]:
         tracker.detect_frame(crowded, set(icons), my_team="ORDER")
     crowded_ms = (time.perf_counter() - t0) * 1000.0 / n_mm
 
+    team_map, faces = _allies_minimap()
+    tracker = MinimapTracker()
+    for name, champ_icon in faces.items():
+        tracker.register_ally_icon(name, champ_icon)
+    team = tuple(SimpleNamespace(champion=name, is_dead=False, team="ORDER") for name in faces)
+    t0 = time.perf_counter()
+    for _ in range(n_mm):
+        tracker.locate_allies(team_map, SimpleNamespace(allies=team, me=team[0]), 100.0)
+    allies_ms = (time.perf_counter() - t0) * 1000.0 / n_mm
+
     # 3. Benchmark do VAD por energia RMS (bloco de 64 ms a 16 kHz)
     pcm_block = (b"\x10\x02" * 1024)
     t0 = time.perf_counter()
@@ -259,6 +283,7 @@ def run_local_benchmark() -> dict[str, float]:
 
     cpu_pct_est = (
         max(minimap_ms * 2.0, crowded_ms)  # 2 fotos/s nas rotas; 1 foto/s depois, contando teamfight eterna
+        + allies_ms / ALLY_EVERY_S
         + (encode_ms / 60.0)  # 1 check-in 720p por minuto
         + (vad_ms * 15.6)  # 15.6 blocos/s de 64 ms (quando Mãos-Livres ligado)
         + (parse_ms + mid_iq_ms)  # 1 poll da API por segundo
@@ -270,6 +295,7 @@ def run_local_benchmark() -> dict[str, float]:
         "minimap_kb": round(len(cap.minimap_jpeg) / 1024.0, 1) if cap else 0.0,
         "minimap_2fps_ms": round(minimap_ms, 2),
         "minimap_crowded_ms": round(crowded_ms, 2),
+        "minimap_allies_ms": round(allies_ms, 2),
         "ram_mb": round(_process_memory_mb(), 1),
         "vad_block_ms": round(vad_ms, 3),
         "api_parse_ms": round(parse_ms, 3),
@@ -280,6 +306,7 @@ def run_local_benchmark() -> dict[str, float]:
     print("=== BENCHMARK LOCAL DE DESEMPENHO (0% IA local) ===")
     print(f"  Codificação 720p (2 quadros + minimapa): {results['encode_720p_pair_ms']:.2f} ms  ({results['lane_kb']} KB + {results['minimap_kb']} KB)")
     print(f"  Rastreador do minimapa (por foto, 2/s) : {results['minimap_2fps_ms']:.2f} ms  (5 inimigos colados: {results['minimap_crowded_ms']:.2f} ms, 1/s)")
+    print(f"  Você e aliados no minimapa             : {results['minimap_allies_ms']:.2f} ms  (a cada {ALLY_EVERY_S:.1f}s)")
     print(f"  VAD Mãos-Livres (bloco de 64 ms)       : {results['vad_block_ms']:.3f} ms")
     print(f"  Parser Live API + Motor Mid Challenger : {results['api_parse_ms']:.3f} ms + {results['mid_iq_ms']:.3f} ms")
     print(f"  Uso estimado total em 1 núcleo de CPU  : até ~{results['est_single_core_cpu_pct']:.2f}% (sem contar a foto da tela)")

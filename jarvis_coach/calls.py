@@ -80,6 +80,9 @@ def base_attacked(snap: GameSnapshot, under: str) -> str:
     return f"Eles entraram na sua base, {snap.allies_alive} contra {snap.enemies_alive}. Volta e defende com o time."
 
 
+BASE_RECOVERY_S = 45.0  # torre do inibidor caiu agora: a wave que a derrubou ainda está lá dentro
+
+
 def after_fight(
     snap: GameSnapshot, alive: list[str], soon: str, ddragon: DataDragonClient | None = None, seen: Sightings | None = None
 ) -> str:
@@ -99,7 +102,9 @@ def after_fight(
             return ""
         if read_base(snap, False).nexus_towers_down or (enemies == 0 and open_lane and window >= 20.0):
             plan = "Vai direto no Nexus, termina o jogo."
-        elif snap.hp_pct < 0.30:
+        elif read_base(snap, True).last_loss_age_s <= BASE_RECOVERY_S:
+            plan = "Eles acabaram de abrir sua base: limpa a wave dela antes de sair."
+        elif snap.hp_pct < 0.45:
             plan = "Você está com pouca vida: dá base enquanto o time pega o mapa."
         elif "Dragão Ancião" in alive:
             plan = "Dragão Ancião agora."

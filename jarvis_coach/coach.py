@@ -28,7 +28,7 @@ from .ddragon import DataDragonClient
 from .hotkeys import GlobalHotkeyMonitor
 from .lcu import DraftSnapshot, LCUClient
 from .live_api import GameSnapshot, LiveClientAPI
-from .facts import contradiction, crowded, read_base, read_towers, siege, situation
+from .facts import contradiction, crowded, finished_items, read_base, read_towers, siege, situation
 from .live_brain import GeminiLiveSession
 from .match_log import MatchLog
 from .match_memory import MatchMemory
@@ -50,6 +50,10 @@ MINIMAP_DEBUG_MAX_FILES = 400
 GLANCE_TRIGGERS = frozenset(
     {"STRATEGY", "AFTER_FIGHT", "OBJECTIVE_SOON", "OBJECTIVE_FREE", "MAP_NUMBERS", "BUFF_TAKEN", "HIGH_GOLD_RECALL"}
 )
+
+
+CALIBRATE_FROM_S = 3.0
+CALIBRATION_TRIES = 60  # 12 no primeiro minuto, depois uma a cada 30s
 
 
 class JarvisCoach:
@@ -257,7 +261,7 @@ class JarvisCoach:
             else f"HELIUM STREAMING ({self.config.gemini_model}, voz {helium_voice})"
         )
         print("=" * 72)
-        print("  LoL JARVIS COACH v4.4 — Assistente Proativo (Mid Challenger / 720p)")
+        print("  LoL JARVIS COACH v4.5 — Assistente Proativo (Mid Challenger / 720p)")
         print("=" * 72)
         print(f"  Motor Voz  : {mode_str}")
         print(
@@ -663,8 +667,10 @@ class JarvisCoach:
     def _fresh_facts(self, snap: GameSnapshot) -> str:
         """Só o que é verdade neste segundo: quem vive, bases, e onde cada inimigo foi visto."""
         where = self.minimap_tracker.format_map_memory(self._game_now(), max_age_s=40.0)
+        owned = finished_items(snap)
+        items = f"ITENS PRONTOS QUE O JOGADOR JÁ TEM (nunca recomende de novo): {', '.join(owned)}." if owned else ""
         return "\n".join(
-            p for p in ("[Telemetria silenciosa — não responda]", situation(snap, self.triggers.sightings()), where) if p
+            p for p in ("[Telemetria silenciosa — não responda]", situation(snap, self.triggers.sightings()), items, where) if p
         )
 
     def _sync_live_context(self, snap: GameSnapshot) -> None:
@@ -684,6 +690,7 @@ class JarvisCoach:
             tuple(towers.enemy.values()),
             read_base(snap, True).inhibs_down,
             self._under_siege,
+            tuple(finished_items(snap)),
         )
         changed = bool(self._last_live_sync_state) and state != self._last_live_sync_state
         due = now_m - self._last_live_sync_t >= LIVE_SYNC_INTERVAL_S and not self.triggers.combat.in_combat(snap.game_time_s)
@@ -706,33 +713,39 @@ class JarvisCoach:
         )
 
     def _start_minimap_tracker_for_match(self, snap: GameSnapshot) -> None:
-        """Baixa os 5 ícones inimigos (cache em disco) e liga o loop do minimapa a 2 FPS."""
+        """Baixa os ícones dos 10 campeões (cache em disco) e liga o loop do minimapa a 2 FPS."""
         self._match_stop_event.set()
         match_stop = threading.Event()
         self._match_stop_event = match_stop
         enemies = [(e.champion, e.raw_champion_name) for e in snap.enemies]
+        allies = [(a.champion, a.raw_champion_name) for a in snap.allies]
 
         def _bootstrap_and_loop() -> None:
             missing = list(enemies)
+            missing_allies = list(allies)
             next_icon_try = 0.0
-            calibration_tries = 12 if self.config.minimap_auto_size and snap.is_summoners_rift else 0
+            calibration_tries = CALIBRATION_TRIES if self.config.minimap_auto_size and snap.is_summoners_rift else 0
             next_calibration = 0.0
             announced = False
             while self._in_match and not match_stop.is_set() and not self._stop_event.is_set():
                 t0 = time.monotonic()
                 try:
-                    if missing and t0 >= next_icon_try:
+                    if (missing or missing_allies) and t0 >= next_icon_try:
+                        had_missing = bool(missing)
                         missing = [e for e in missing if not self._load_enemy_icon(*e)]
+                        missing_allies = [a for a in missing_allies if not self._load_ally_icon(*a)]
                         next_icon_try = time.monotonic() + 30.0
-                        if not announced or not missing:
+                        if not announced or (had_missing and not missing):
                             announced = True
                             ok = len(enemies) - len(missing)
                             self._log("MINIMAPA", f"Rastreador ativo para {ok}/{len(enemies)} inimigos.")
                     if is_lol_window_focused(require_focus=self.config.require_lol_focus):
-                        if calibration_tries > 0 and t0 >= next_calibration:
+                        # A API já responde na tela de carregamento, onde ainda não há minimapa para medir.
+                        if calibration_tries > 0 and t0 >= next_calibration and self._game_now() >= CALIBRATE_FROM_S:
                             calibration_tries -= 1
-                            next_calibration = t0 + 5.0
-                            if self._calibrate_minimap(last_try=calibration_tries == 0):
+                            tried = CALIBRATION_TRIES - calibration_tries
+                            next_calibration = t0 + (5.0 if tried < 12 else 30.0)
+                            if self._calibrate_minimap(warn=tried == 12):
                                 calibration_tries = 0
                         if self.minimap_tracker.registered_champions:
                             self._track_minimap_frame()
@@ -758,7 +771,11 @@ class JarvisCoach:
         icon = self.ddragon.get_champion_icon(champion, raw_champion_name=raw_name)
         return icon is not None and self.minimap_tracker.register_enemy_icon(champion, icon)
 
-    def _calibrate_minimap(self, last_try: bool) -> bool:
+    def _load_ally_icon(self, champion: str, raw_name: str) -> bool:
+        icon = self.ddragon.get_champion_icon(champion, raw_champion_name=raw_name)
+        return icon is not None and self.minimap_tracker.register_ally_icon(champion, icon)
+
+    def _calibrate_minimap(self, warn: bool) -> bool:
         """Acha tamanho e lado reais do minimapa; se não tiver certeza, mantém o do .env."""
         map_image = self.ddragon.get_map_image()
         if map_image is None:
@@ -776,11 +793,11 @@ class JarvisCoach:
             side_pt = "direito" if box.side == "right" else "esquerdo"
             self._log("MINIMAPA", f"Tamanho detectado: {box.ratio:.3f} da altura, lado {side_pt} (certeza {score:.2f}).")
             return True
-        if last_try:
+        if warn:
             self._log(
                 "MINIMAPA",
-                f"Não reconheci o tamanho do minimapa (certeza {score:.2f}); usando MINIMAP_RATIO="
-                f"{self.config.minimap_ratio}. Confira o debug_minimap.jpg do testar_jarvis.bat.",
+                f"Ainda não reconheci o tamanho do minimapa (certeza {score:.2f}); usando MINIMAP_RATIO="
+                f"{self.config.minimap_ratio} e tentando de novo. Confira o debug_minimap.jpg do testar_jarvis.bat.",
             )
         return False
 
@@ -899,8 +916,9 @@ class JarvisCoach:
         if not self._in_match or latest is None or self._is_jarvis_speaking:
             return False
         # As frases que saem sem olhar a tela são ditas no instante da decisão, e o motor já pesou o combate.
-        if (not trigger.line or trigger.kind in GLANCE_TRIGGERS) and self.triggers.combat.in_combat(self._game_now()):
-            return False
+        if not trigger.line or trigger.kind in GLANCE_TRIGGERS:
+            if self.triggers.combat.in_combat(self._game_now()) or self._in_the_crowd(latest):
+                return False
         if latest.me.is_dead != snap.me.is_dead:
             return False
         if trigger.line:
@@ -908,6 +926,11 @@ class JarvisCoach:
             if contradiction(trigger.line, latest, seen) or crowded(trigger.line, latest, seen):
                 return False
         return time.monotonic() - started_at <= (12.0 if trigger.needs_vision else 8.0)
+
+    def _in_the_crowd(self, snap: GameSnapshot) -> bool:
+        """Dois ou mais inimigos em cima do jogador: é luta, mesmo que ele ainda não tenha levado dano."""
+        near = self.minimap_tracker.view(self._game_now()).enemies_near_me
+        return not snap.me.is_dead and len(near) >= 2
 
     def _run_proactive_trigger(self, snap: GameSnapshot, trigger: CoachTrigger, force_speak: bool) -> None:
         started_at = time.monotonic()
@@ -921,8 +944,9 @@ class JarvisCoach:
                 self.triggers.release(trigger)
                 return
 
-            if trigger.kind in GLANCE_TRIGGERS and not snap.me.is_dead and self.brain.claude.configured:
-                # O placar não mostra onde o jogador está nem o que ele está fazendo; a tela mostra.
+            near = self.minimap_tracker.view(self._game_now()).enemies_near_me
+            if trigger.kind in GLANCE_TRIGGERS and near and not snap.me.is_dead and self.brain.claude.configured:
+                # Inimigo perto pode ser luta ou só rota: isso o minimapa não diz, a tela diz.
                 looked = self._capture_now()
                 facts = f"{situation(snap, self.triggers.sightings())}\n{self.minimap_tracker.format_map_memory(self._game_now())}"
                 why_not = self.brain.glance(trigger.line, snap, facts, looked)

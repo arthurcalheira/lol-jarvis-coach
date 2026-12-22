@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo ========================================================
-echo   Diagnostico Completo - LoL Jarvis Coach v4.4
+echo   Diagnostico Completo - LoL Jarvis Coach v4.5
 echo ========================================================
 echo.
 echo [1/4] Benchmark local de CPU/ms (confere impacto zero nos FPS)...

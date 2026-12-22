@@ -17,7 +17,7 @@ from jarvis_coach.coach import JarvisCoach
 from jarvis_coach.config import Config
 from jarvis_coach.live_api import parse_allgamedata
 from jarvis_coach.minimap_calibration import MinimapBox
-from jarvis_coach.minimap_tracker import MinimapAlert
+from jarvis_coach.minimap_tracker import MapView, MinimapAlert
 from jarvis_coach.simulator import _build_payload
 from jarvis_coach.strategist import parse_plan
 from jarvis_coach.triggers import CoachTrigger
@@ -266,8 +266,47 @@ class TestCoachFlow(unittest.TestCase):
         self.coach._handle_active_snapshot(self._snap(602.0, dead=True))
         self.assertEqual(cuts, [1])
 
+    def _enemies_near(self, *names: str) -> None:
+        self.coach.minimap_tracker.view = lambda _now: MapView(my_zone="MID_LANE", enemies_near_me=names)  # type: ignore[method-assign]
+
+    def test_no_enemy_near_means_no_wait_for_the_screen(self) -> None:
+        snap = self._start(1500.0)
+        self.coach.brain.claude._key = "sk-ant-teste"
+        self.coach.brain.glance = lambda *_a: self.fail("não havia inimigo perto para conferir")  # type: ignore[method-assign]
+        self._enemies_near()
+        self.coach._busy_lock.acquire()
+        self.coach._run_proactive_trigger(snap, CoachTrigger("STRATEGY", line="Chama o Viego e leva a segunda torre."), False)
+        self.assertEqual(len(self.speaker.said), 1)
+
+    def test_two_enemies_on_top_of_the_player_is_a_fight(self) -> None:
+        snap = self._start(1500.0)
+        self._enemies_near("Lee Sin", "Darius")
+        self.coach._busy_lock.acquire()
+        self.coach._run_proactive_trigger(snap, CoachTrigger("STRATEGY", line="Chama o Viego e leva a segunda torre."), False)
+        self.assertEqual(self.speaker.said, [])
+
+    def test_minimap_is_measured_only_after_the_loading_screen(self) -> None:
+        measured: list[float] = []
+        clock = {"now": 0.0}
+        self.coach._game_now = lambda: clock["now"]  # type: ignore[method-assign]
+        self.coach._calibrate_minimap = lambda warn: measured.append(clock["now"]) or True  # type: ignore[method-assign]
+        self.coach._load_enemy_icon = lambda *_a: False  # type: ignore[method-assign]
+        self.coach._load_ally_icon = lambda *_a: False  # type: ignore[method-assign]
+        self.coach._minimap_step_s = lambda: 0.05  # type: ignore[method-assign]
+        self.coach._in_match = True
+        self.coach._start_minimap_tracker_for_match(self._snap(0.0))
+        self.addCleanup(self.coach._match_stop_event.set)
+        time.sleep(0.3)
+        self.assertEqual(measured, [])
+        clock["now"] = 5.0
+        deadline = time.monotonic() + 2.0
+        while not measured and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(measured, [5.0])
+
     def test_macro_call_is_checked_against_the_screen(self) -> None:
         snap = self._start(1500.0)
+        self._enemies_near("Yasuo")
         self.coach.brain.claude._key = "sk-ant-teste"
         asked: list[str] = []
         answer = {"why": "quatro inimigos no mid"}
@@ -479,11 +518,11 @@ class TestCoachFlow(unittest.TestCase):
         self.coach.screen.capture_corner = lambda _side: Image.new("RGB", (8, 8))  # type: ignore[method-assign]
         fake = SimpleNamespace(locate=lambda _img, side: (0.8, box) if side == "left" else (0.1, MinimapBox(0.2)))
         with mock.patch("jarvis_coach.coach.MinimapCalibrator", lambda _m: fake):
-            self.assertTrue(self.coach._calibrate_minimap(last_try=False))
+            self.assertTrue(self.coach._calibrate_minimap(warn=False))
         self.assertEqual(self.coach.screen.minimap_box, box)
         weak = SimpleNamespace(locate=lambda _img, side: (0.2, MinimapBox(0.15)))
         with mock.patch("jarvis_coach.coach.MinimapCalibrator", lambda _m: weak):
-            self.assertFalse(self.coach._calibrate_minimap(last_try=True))
+            self.assertFalse(self.coach._calibrate_minimap(warn=True))
         self.assertEqual(self.coach.screen.minimap_box, box)
 
 

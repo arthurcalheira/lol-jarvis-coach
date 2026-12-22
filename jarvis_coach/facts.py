@@ -10,7 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from .live_api import GameSnapshot, PlayerInfo, parse_structure_name
+from .live_api import COMPLETED_ITEM_MIN_GOLD, GameSnapshot, PlayerInfo, parse_structure_name
 
 LANES = ("TOP", "MID", "BOT")
 LANE_OF_PT = {"TOP": "do top", "MID": "do mid", "BOT": "do bot"}
@@ -210,6 +210,9 @@ def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) 
         towers = read_towers(snap)
         if not towers.base_exposed(True) and not towers.unknown:
             return "a base do seu time não está exposta"
+    owned = _tells_to_buy_owned(plain, snap)
+    if owned:
+        return f"o jogador já tem {owned}"
     for player in snap.enemies:
         if player.is_dead:
             continue
@@ -219,6 +222,33 @@ def contradiction(text: str, snap: GameSnapshot, seen: Sightings | None = None) 
         waiting = rf"\b(renascer|nascer|respawn|morte)( d[oae])? {name}\b"
         if re.search(rf"\b{name}\b{_DEAD_AFTER}", plain) or re.search(waiting, plain):
             return f"{player.champion} está vivo"
+    return ""
+
+
+_BUY = (
+    r"\b(?:fech(?:a|e|ar)|compr(?:a|e|ar)|peg(?:a|ue|ar)|termin(?:a|e|ar)|complet(?:a|e|ar)|mont(?:a|e|ar)|faz|faca)"
+    r"(?: (?:o|a|os|as|logo|agora|ja|sua|seu|suas|seus|teu|tua))*"
+)
+
+
+def finished_items(snap: GameSnapshot) -> list[str]:
+    """Itens prontos e botas do jogador: comprar outro igual nunca é conselho."""
+    return [
+        it.name
+        for it in snap.me.items
+        if it.slot != 6 and it.name and (it.price > 300 if it.is_boots else it.price >= COMPLETED_ITEM_MIN_GOLD)
+    ]
+
+
+def _tells_to_buy_owned(plain: str, snap: GameSnapshot) -> str:
+    for item in finished_items(snap):
+        full = _plain(item)
+        names = [full]
+        tail = full.split()[-2:]  # "Rei Destruído" para "Espada do Rei Destruído"
+        if len(tail) == 2 and tail[0] not in {"de", "da", "do", "das", "dos"}:
+            names.append(" ".join(tail))
+        if any(len(n.split()) >= 2 and re.search(rf"{_BUY} {re.escape(n)}\b", plain) for n in names):
+            return item
     return ""
 
 

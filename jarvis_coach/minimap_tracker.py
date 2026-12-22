@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import itemgetter, mul
 from typing import Callable
 
@@ -196,7 +196,9 @@ def _circle_offsets(radius: float) -> tuple[tuple[int, int], ...]:
     )
 
 
-def _rings_inside_blob(pixels: list[int], radius: float, max_rings: int) -> list[tuple[int, int]]:
+def _rings_inside_blob(
+    pixels: list[int], radius: float, max_rings: int, min_share: float = 0.50
+) -> list[tuple[int, int]]:
     """Acha círculos de raio conhecido dentro de uma mancha vermelha (votação tipo Hough).
 
     É o que separa o campeão dos minions encostados nele e dois inimigos colados. É também a parte
@@ -207,7 +209,7 @@ def _rings_inside_blob(pixels: list[int], radius: float, max_rings: int) -> list
     width = GRID_SIZE + 2 * pad
     circle = _circle_offsets(radius)
     steps = [y * width + x for x, y in circle]
-    needed = 0.50 * len(circle)
+    needed = min_share * len(circle)
     remaining = [(p // GRID_SIZE + pad) * width + p % GRID_SIZE + pad for p in pixels]
     votes = [0] * (width * width)
     for cur in remaining:
@@ -320,6 +322,32 @@ def _is_hollow(raw: bytes, area: int, min_x: int, max_x: int, min_y: int, max_y:
     return total > 0 and sum(row.count(255) for row in rows) / total <= 0.72
 
 
+# Raio do ícone de campeão em relação ao minimapa, medido em telas reais (12 px num mapa de 162).
+ICON_RADIUS = 0.074
+
+
+def find_ally_rings(minimap_img: Image.Image, radius: float = ICON_RADIUS, max_rings: int = 6) -> list[RingCandidate]:
+    """Anéis azuis dos aliados e do próprio jogador (a borda é a mesma, medida em (80, 160, 227)).
+
+    O rio e as torres também são azuis, mas o rio nunca chega nesse brilho e as torres puxam para o verde.
+    A cor é testada na resolução original: o anel tem 1 px e, reduzido antes, viraria cor de rio.
+    """
+    r, g, b = minimap_img.convert("RGB").split()
+    mask = ImageChops.darker(
+        ImageChops.darker(b.point(lambda v: 255 if v >= 190 else 0), g.point(lambda v: 255 if 120 <= v <= 185 else 0)),
+        ImageChops.darker(
+            r.point(lambda v: 255 if v <= 125 else 0),
+            ImageChops.subtract(b, g).point(lambda v: 255 if v >= 45 else 0),
+        ),
+    )
+    raw = mask.resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BOX).point(lambda v: 255 if v >= 70 else 0).tobytes()
+    pixels = [i for i, v in enumerate(raw) if v]
+    if not pixels or len(pixels) > 1200:
+        return []
+    centers = _rings_inside_blob(pixels, radius * GRID_SIZE, max_rings=max_rings, min_share=0.30)
+    return [RingCandidate((x + 0.5) / GRID_SIZE, (y + 0.5) / GRID_SIZE, radius, 60) for x, y in centers]
+
+
 class _Track:
     """Caminho recente de um campeão no minimapa."""
 
@@ -363,6 +391,21 @@ MAX_GAP_S = 1.6  # some por até ~3 quadros (sobreposição, piscada) sem perder
 VISIBLE_NOW_S = 1.6
 
 
+@dataclass(frozen=True)
+class MapView:
+    """Quem está onde neste instante, só com o que o minimapa mostrou."""
+
+    my_zone: str = ""  # "" = o próprio ícone não foi achado há pouco
+    allies: dict[str, tuple[str, float]] = field(default_factory=dict)  # campeão -> (zona, há quantos segundos)
+    unnamed_allies: tuple[str, ...] = ()  # zonas de aliados vistos cujo retrato estava coberto
+    enemies_near_me: tuple[str, ...] = ()
+
+
+ALLY_EVERY_S = 1.4  # aliados não precisam do ritmo cheio: só o inimigo gera alerta de gank
+NEAR_ME = 0.11  # ~1600 unidades: distância de luta ou de chegar em 2 a 3 segundos
+VIEW_MAX_AGE_S = 4.0
+
+
 class MinimapTracker:
     """Rastreia os 5 campeões inimigos no minimapa com direção de movimento e alertas para o Mid."""
 
@@ -384,10 +427,17 @@ class MinimapTracker:
         self.champion_cooldown_s = champion_cooldown_s
         self.info_cooldown_s = info_cooldown_s
         self._templates: dict[str, tuple[float, ...]] = {}
+        self._ally_templates: dict[str, tuple[float, ...]] = {}
         self.reset()
 
     def reset(self) -> None:
         self._templates = {}
+        self._ally_templates = {}
+        self._ally_pos: dict[str, tuple[float, float, str, float]] = {}  # campeão -> (nx, ny, zona, t)
+        self._enemy_pos: dict[str, tuple[float, float, float]] = {}
+        self._unnamed: list[str] = []
+        self._last_ally_t = -999.0
+        self._me = ""
         self._tracks: dict[str, _Track] = {}
         self._radii: deque[float] = deque(maxlen=25)
         self._last_seen: dict[str, tuple[str, float]] = {}  # champ -> (zone, t)
@@ -403,6 +453,68 @@ class MinimapTracker:
             return False
         self._templates[champion] = vec
         return True
+
+    def register_ally_icon(self, champion: str, icon_img: Image.Image) -> bool:
+        """Template de um aliado ou do próprio jogador."""
+        vec = extract_portrait_vector(icon_img)
+        if vec is None:
+            return False
+        self._ally_templates[champion] = vec
+        return True
+
+    def locate_allies(self, rgb: Image.Image, snap: GameSnapshot, now_s: float) -> None:
+        """Acha aliados e o jogador. Quem o retrato não decide é resolvido por continuidade ou por exclusão."""
+        alive = {p.champion for p in snap.allies if not p.is_dead}
+        for champ in [c for c in self._ally_pos if c not in alive]:
+            self._ally_pos.pop(champ, None)
+        templates = {c: v for c, v in self._ally_templates.items() if c in alive}
+        if not templates:
+            return
+        rings = find_ally_rings(rgb)
+        pairs = [
+            (sim, idx, champ)
+            for idx, ring in enumerate(rings)
+            for champ, sim in self._identify(rgb, ring, templates, threshold=0.58, margin=0.05)
+        ]
+        found: dict[str, int] = {}
+        for _, idx, champ in sorted(pairs, reverse=True):
+            if champ not in found and idx not in found.values():
+                found[champ] = idx
+        # O retrato falha quando outro ícone ou o retângulo da câmera cobre parte dele: segue o caminho.
+        for idx, ring in enumerate(rings):
+            if idx in found.values():
+                continue
+            close = [
+                (math.hypot(ring.nx - x, ring.ny - y), champ)
+                for champ, (x, y, _, t) in self._ally_pos.items()
+                if champ not in found and math.hypot(ring.nx - x, ring.ny - y) <= 0.03 + 0.04 * min(4.0, now_s - t)
+            ]
+            if close:
+                found[min(close)[1]] = idx
+        missing = [c for c in alive if c not in found]
+        loose = [i for i in range(len(rings)) if i not in found.values()]
+        if len(missing) == 1 and len(loose) == 1:
+            found[missing[0]] = loose[0]
+        for champ, idx in found.items():
+            ring = rings[idx]
+            self._ally_pos[champ] = (ring.nx, ring.ny, classify_sr_zone(ring.nx, ring.ny, snap.me.team), now_s)
+        self._unnamed = [
+            classify_sr_zone(ring.nx, ring.ny, snap.me.team) for i, ring in enumerate(rings) if i not in found.values()
+        ]
+
+    def view(self, now_s: float) -> MapView:
+        allies = {c: (zone, now_s - t) for c, (_, _, zone, t) in list(self._ally_pos.items()) if now_s - t <= VIEW_MAX_AGE_S}
+        allies.pop(self._me, None)
+        unnamed = tuple(self._unnamed) if now_s - self._last_ally_t <= VIEW_MAX_AGE_S else ()
+        me = self._ally_pos.get(self._me)
+        if me is None or now_s - me[3] > VIEW_MAX_AGE_S:
+            return MapView(allies=allies, unnamed_allies=unnamed)
+        near = tuple(
+            champ
+            for champ, (x, y, t) in list(self._enemy_pos.items())
+            if now_s - t <= VIEW_MAX_AGE_S and math.hypot(x - me[0], y - me[1]) <= NEAR_ME
+        )
+        return MapView(my_zone=me[2], allies=allies, unnamed_allies=unnamed, enemies_near_me=near)
 
     @property
     def registered_champions(self) -> set[str]:
@@ -459,7 +571,12 @@ class MinimapTracker:
         return detections
 
     def _identify(
-        self, rgb: Image.Image, cand: RingCandidate, templates: dict[str, tuple[float, ...]]
+        self,
+        rgb: Image.Image,
+        cand: RingCandidate,
+        templates: dict[str, tuple[float, ...]],
+        threshold: float | None = None,
+        margin: float | None = None,
     ) -> list[tuple[str, float]]:
         """Diz qual campeão está no anel, ou lista vazia se não há certeza suficiente."""
         mw, mh = rgb.size
@@ -498,7 +615,9 @@ class MinimapTracker:
         ranked = sorted(best.items(), key=itemgetter(1), reverse=True)
         champ, sim = ranked[0]
         runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
-        if sim < self.similarity_threshold or sim - runner_up < self.similarity_margin:
+        threshold = self.similarity_threshold if threshold is None else threshold
+        margin = self.similarity_margin if margin is None else margin
+        if sim < threshold or sim - runner_up < margin:
             return []
         return [(champ, sim)]
 
@@ -521,6 +640,7 @@ class MinimapTracker:
             if enemy.is_dead:
                 self._tracks.pop(enemy.champion, None)
                 self._last_seen.pop(enemy.champion, None)
+                self._enemy_pos.pop(enemy.champion, None)
 
         alive = {e.champion for e in snap.enemies if not e.is_dead}
         self.confirmed_now = []
@@ -531,7 +651,13 @@ class MinimapTracker:
             track.add(now_s, det.nx, det.ny, det.similarity >= 0.75, self.confirm_frames)
             if track.confirmed:
                 self._last_seen[det.champion] = (det.zone, now_s)
+                self._enemy_pos[det.champion] = (det.nx, det.ny, now_s)
                 self.confirmed_now.append(det)
+
+        self._me = snap.me.champion
+        if self._ally_templates and now_s - self._last_ally_t >= ALLY_EVERY_S:
+            self._last_ally_t = now_s
+            self.locate_allies(minimap_img.convert("RGB"), snap, now_s)
 
         alert = self._next_alert(snap, now_s, can_alert)
         return [alert] if alert is not None else []
@@ -654,6 +780,16 @@ class MinimapTracker:
             net, span, _ = track.mid_progress(now_s) if track is not None else (0.0, 0.0, 1.0)
             moving = "" if span < 0.9 or abs(net) < 0.026 else (", indo pro Mid" if net > 0 else ", se afastando do Mid")
             items.append(f"{champ}: {label} (visível agora{moving})")
-        if not items:
-            return ""
-        return "Minimapa local (últimas aparições; quem não está aqui não foi visto): " + " | ".join(items[:5])
+        view = self.view(now_s)
+        parts = []
+        if view.my_zone:
+            parts.append(f"O JOGADOR está em: {ZONE_LABELS_PT.get(view.my_zone, view.my_zone)}")
+        if view.enemies_near_me:
+            parts.append(f"Inimigos PERTO do jogador agora: {', '.join(view.enemies_near_me)}")
+        allies = [f"{c} em {ZONE_LABELS_PT.get(zone, zone)}" for c, (zone, _) in sorted(view.allies.items())]
+        allies += [f"um aliado não identificado em {ZONE_LABELS_PT.get(zone, zone)}" for zone in view.unnamed_allies]
+        if allies:
+            parts.append(f"Aliados: {', '.join(allies)} (quem falta na lista pode só não ter sido reconhecido)")
+        if items:
+            parts.append("Inimigos (últimas aparições; quem não está aqui não foi visto): " + " | ".join(items[:5]))
+        return "MINIMAPA LOCAL. " + ". ".join(parts) if parts else ""
